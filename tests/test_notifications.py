@@ -3,7 +3,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -95,11 +95,20 @@ class NotificationLogicTests(unittest.TestCase):
         self.assertEqual(1, len(payload["tasks"]))
 
     def test_declining_or_negating_is_never_agreement(self):
-        for answer in ("好", "好呀", "全部给我看看"):
+        for answer in (
+            "好",
+            "好呀",
+            "全部给我看看",
+            "ok，给我说一下吧",
+            "ＯＫ",
+            "把剩下的都告诉我",
+        ):
             self.assertTrue(agrees_to_expand(answer))
         for answer in ("不用", "不需要全部", "不要全都发来", "全部不用发", "先别列完整清单"):
             self.assertFalse(agrees_to_expand(answer), answer)
             self.assertFalse(requests_all(answer), answer)
+        for unrelated in ("ok，给我说一下天气吧", "可以把所有提醒都关了吗", "我看完了"):
+            self.assertFalse(agrees_to_expand(unrelated), unrelated)
 
 
 class NotificationIntegrationTests(unittest.IsolatedAsyncioTestCase):
@@ -183,6 +192,84 @@ class NotificationIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.plugin.store.get_meta("more_offer:123:qq:private:123"))
         self.assertEqual(8, len(self.plugin.store.list_tasks("123")))
 
+    async def test_actual_qq_reply_continues_summary_with_active_chat_context(self):
+        self.seed()
+        history = [
+            {"role": "system", "content": "系统内部信息"},
+            {"role": "user", "content": [{"type": "text", "text": "我等会儿去复习英语"}]},
+            {"role": "tool", "content": "工具内部数据"},
+            {"role": "assistant", "content": "等你复习完再歇歇呀"},
+        ]
+        self.context.conversation_manager = types.SimpleNamespace(
+            get_curr_conversation_id=AsyncMock(return_value="active"),
+            get_conversation=AsyncMock(
+                return_value=types.SimpleNamespace(cid="active", history=json.dumps(history))
+            ),
+        )
+        self.context.llm_generate.return_value = self.natural_reply()
+        await self.plugin._daily_summary(NOW)
+        self.context.conversation_manager.get_conversation.assert_awaited_once_with(
+            "qq:private:123", "active"
+        )
+        payload = json.loads(self.context.llm_generate.await_args.kwargs["prompt"])
+        self.assertEqual(
+            ["我等会儿去复习英语", "等你复习完再歇歇呀"],
+            [turn["text"] for turn in payload["recent_dialogue"]],
+        )
+        notice = self.context.send_message.await_args.args[1].text
+        event = Event("ok，给我说一下吧", message_id="yes")
+        self.plugin.store.close()
+        self.plugin.store = adapter.TaskStore(self.path)
+        # A failed or invalid model answer must still expand from real pending tasks.
+        self.context.llm_generate.side_effect = RuntimeError("model offline")
+        replies = [reply async for reply in self.plugin.auto_capture(event)]
+        self.assertTrue(event.stopped)
+        self.assertEqual(1, len(replies))
+        self.assertIn("下周远期课程6", replies[0])
+        payload = json.loads(self.context.llm_generate.await_args.kwargs["prompt"])
+        self.assertEqual(
+            [notice, event.text], [turn["text"] for turn in payload["recent_dialogue"][-2:]]
+        )
+        self.assertEqual([], [reply async for reply in self.plugin.auto_capture(event)])
+
+        req = types.SimpleNamespace(
+            system_prompt="当前人格",
+            func_tool=types.SimpleNamespace(tools=[types.SimpleNamespace(name="personal_todo")]),
+            conversation=types.SimpleNamespace(cid="active"),
+        )
+        await self.plugin.enrich_chat(Event("刚才那项什么时候截止", message_id="next"), req)
+        self.assertIn(notice.splitlines()[0], req.system_prompt)
+        self.assertIn('"followup"', req.system_prompt)
+        req.conversation.cid = "different"
+        await self.plugin.enrich_chat(Event("聊聊天", message_id="new-chat"), req)
+        self.assertNotIn('"last_todo_notification"', req.system_prompt)
+        self.assertNotIn('"last_referenced_task_ids"', req.system_prompt)
+
+    async def test_expansion_uses_current_persona_to_answer_with_the_remaining_task(self):
+        far = self.add("期末复习提纲", "2026-11-22T23:00:00+08:00")
+        self.context.llm_generate.return_value = types.SimpleNamespace(
+            completion_text=json.dumps(
+                {"items": [], "closing": "还有1项，要一起说给你听吗？"}, ensure_ascii=False
+            )
+        )
+        await self.plugin._daily_summary(NOW)
+        self.context.llm_generate.return_value = types.SimpleNamespace(
+            completion_text=json.dumps(
+                {
+                    "items": [
+                        {"id": far["id"], "text": "主人，期末复习提纲是11月22日 23:00截止哦。"}
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        )
+        event = Event("ok，给我说一下吧", message_id="yes")
+        (reply,) = [reply async for reply in self.plugin.auto_capture(event)]
+        self.assertIn("主人，期末复习提纲", reply)
+        self.assertIn(
+            "你是爱撒娇的猫娘", self.context.llm_generate.await_args.kwargs["system_prompt"]
+        )
+
     async def test_unrelated_message_does_not_leave_a_stale_yes_permission(self):
         self.seed()
         self.context.llm_generate.return_value = self.natural_reply()
@@ -194,6 +281,17 @@ class NotificationIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin.enrich_chat(Event("今天天气真好", message_id="chat"), req)
         result = await self.plugin.personal_todo(Event("好", message_id="later"), "list")
         self.assertNotIn("下周远期课程", result)
+
+    async def test_unrelated_qq_reply_passes_through_to_ordinary_chat(self):
+        self.seed()
+        self.context.llm_generate.return_value = self.natural_reply()
+        await self.plugin._daily_summary(NOW)
+        unrelated = Event("ok，给我说一下天气吧", message_id="chat")
+        self.assertEqual([], [reply async for reply in self.plugin.auto_capture(unrelated)])
+        self.assertFalse(unrelated.stopped)
+        later = Event("好", message_id="later")
+        self.assertEqual([], [reply async for reply in self.plugin.auto_capture(later)])
+        self.assertFalse(later.stopped)
 
     async def test_default_query_is_short_but_explicit_all_is_complete(self):
         self.seed()
@@ -260,6 +358,7 @@ class NotificationIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.config["persona_notifications"] = False
         for n in range(5):
             self.add(f"自定义提醒{n}", "2026-11-22T23:00:00+08:00", times=[NOW])
+        self.add("未到提醒时间的待办", "2026-11-22T23:00:00+08:00")
         await self.plugin._tick(NOW)
         text = self.context.send_message.await_args.args[1].text
         self.assertNotIn("自定义提醒4", text)
@@ -267,8 +366,10 @@ class NotificationIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, self.context.send_message.await_count)
         await self.plugin._tick(NOW + 180)
         self.assertEqual(1, self.context.send_message.await_count)
-        result = await self.plugin.personal_todo(Event("好", message_id="more"), "list")
+        event = Event("ok，给我说一下吧", message_id="more")
+        (result,) = [reply async for reply in self.plugin.auto_capture(event)]
         self.assertIn("自定义提醒4", result)
+        self.assertNotIn("未到提醒时间的待办", result)
 
     async def test_completion_while_generating_does_not_send_stale_task(self):
         near = self.seed()

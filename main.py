@@ -17,7 +17,7 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, StarTools, register
 
 from .compat import has_dsml, infer_read_action, is_format_discussion, is_own_dsml_call
-from .conversation import CONTEXT_MARKER, TOOL_NAME, build_chat_context
+from .conversation import CONTEXT_MARKER, TOOL_NAME, build_chat_context, recent_dialogue
 from .domain import (
     LOCAL_TZ,
     ExtractionError,
@@ -71,7 +71,7 @@ def _integer(value, minimum: int, maximum: int, name: str) -> int:
     return result
 
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 
 
 @register("astrbot_plugin_personal_todo", "Personal Todo contributors", "个人待办与提醒", VERSION)
@@ -191,8 +191,16 @@ class PersonalTodoPlugin(Star):
     async def auto_capture(self, event: AstrMessageEvent):
         """Recognize owner notifications before ordinary chat/merger handlers."""
         if self.config.get("conversational_mode", True):
-            # Native AstrBot chat owns persona, conversation history and tool
-            # execution. Do not race it with a second independent bot response.
+            if (
+                self._owned_chat(event)
+                and self.store
+                and not self._closing
+                and not self._is_command_event(event)
+            ):
+                reply = await self._continue_notification(event)
+                if reply is not None:
+                    event.stop_event()
+                    yield event.plain_result(reply)
             return
         if (
             not self.config.get("auto_capture_enabled", True)
@@ -414,6 +422,7 @@ class PersonalTodoPlugin(Star):
         now: int,
         *,
         scope="pending",
+        notification=None,
     ):
         key = f"more_offer:{owner}:{origin}"
         hidden = len(rows) - len(visible)
@@ -425,6 +434,7 @@ class PersonalTodoPlugin(Star):
                 "hidden_count": hidden,
                 "task_ids": [row["id"] for row in rows],
                 "shown_ids": [row["id"] for row in visible],
+                "notification": notification,
             }
             if hidden
             else None,
@@ -434,6 +444,114 @@ class PersonalTodoPlugin(Star):
         return bool(
             self._more_offer(event, bind=True) and agrees_to_expand(event.get_message_str())
         )
+
+    def _record_sent_notification(
+        self, owner, origin, rows, visible, text, conversation_id, *, scope="pending"
+    ):
+        now = int(time.time())
+        notification = {"time": now, "conversation_id": conversation_id, "text": text[:2800]}
+        self.store.set_meta(f"last_notification:{owner}:{origin}", notification)
+        self._record_more_offer(
+            owner, origin, rows, visible, now, scope=scope, notification=notification
+        )
+        self.store.set_meta(
+            f"focus:{owner}:{origin}",
+            {
+                "ids": [row["id"] for row in visible],
+                "time": now,
+                "conversation_id": conversation_id,
+            },
+        )
+
+    def _last_notification(self, owner, origin, conversation_id):
+        notice = self.store.get_meta(f"last_notification:{owner}:{origin}")
+        if (
+            notice
+            and notice["conversation_id"] == conversation_id
+            and int(time.time()) - notice["time"] <= 7200
+        ):
+            return notice
+        return None
+
+    async def _continue_notification(self, event: AstrMessageEvent) -> str | None:
+        """Resolve a clear reply to an actually sent proactive notification."""
+        offer = self._more_offer(event, bind=True)
+        question = event.get_message_str()
+        if not offer or not offer.get("notification") or not agrees_to_expand(question):
+            return None
+        if any(isinstance(component, Comp.Image) for component in event.get_messages()):
+            return None
+
+        owner, origin = self.owner, event.unified_msg_origin
+        notice = offer["notification"]
+        self.store.set_meta(f"more_offer:{owner}:{origin}", None)
+        conversation_id, conversation = await self._active_conversation(origin)
+        if self.owner != owner or not self.store or self._closing:
+            return None
+        if (
+            conversation_id
+            and notice["conversation_id"]
+            and conversation_id != notice["conversation_id"]
+        ):
+            return None
+
+        ids = set(offer["task_ids"])
+        whole_list = offer["scope"] != "reminders" or re.search(
+            r"全部待办|所有待办|所有任务|完整待办", question
+        )
+
+        def pending():
+            rows = self.store.list_tasks(owner, limit=500)
+            return rows if whole_list else [row for row in rows if row["id"] in ids]
+
+        now = int(time.time())
+        rows = pending()
+        shown = rows[:30]
+        fallback = preview_fallback(shown, now, 0, kind="expansion")
+        if shown:
+            dialogue = recent_dialogue(getattr(conversation, "history", None))[-4:]
+            dialogue.extend(
+                [
+                    {"role": "assistant", "text": notice["text"]},
+                    {"role": "user", "text": question[:320]},
+                ]
+            )
+            answer = await self._notification_text(
+                origin,
+                fallback,
+                tasks=shown,
+                now=now,
+                kind="expansion",
+                conversation=conversation,
+                dialogue=dialogue,
+            )
+            if self.owner != owner or not self.store or self._closing:
+                return None
+            refreshed = pending()
+            if refreshed != rows:
+                rows = refreshed
+                shown = rows[:30]
+                answer = preview_fallback(shown, now, 0, kind="expansion")
+        else:
+            answer = fallback
+        if len(rows) > len(shown):
+            answer += f"\n这条先发前{len(shown)}项，还有{len(rows) - len(shown)}项。"
+        last = self._last_notification(owner, origin, notice["conversation_id"])
+        if last == notice:
+            self.store.set_meta(
+                f"last_notification:{owner}:{origin}",
+                {**notice, "reply": question[:320], "followup": answer[:2800]},
+            )
+            self.store.set_meta(
+                f"focus:{owner}:{origin}",
+                {
+                    "ids": [row["id"] for row in shown],
+                    "time": now,
+                    "conversation_id": conversation_id,
+                },
+            )
+        logger.info("个人待办：接续主动提醒 scope=%s shown=%s", offer["scope"], len(shown))
+        return answer
 
     def _query_facts(self, event: AstrMessageEvent, *, today=False) -> str:
         now = int(time.time())
@@ -562,12 +680,18 @@ class PersonalTodoPlugin(Star):
                 )
             )
             return
+        origin = event.unified_msg_origin
+        conversation_id = getattr(getattr(req, "conversation", None), "cid", None)
+        focus = self.store.get_meta(f"focus:{self.owner}:{origin}")
+        if focus and focus.get("conversation_id", conversation_id) != conversation_id:
+            focus = None
         req.system_prompt = base_prompt + build_chat_context(
             int(time.time()),
             self._chat_task_facts(),
             self._draft(event.unified_msg_origin),
-            self.store.get_meta(f"focus:{self.owner}:{event.unified_msg_origin}"),
+            focus,
             offer=self._more_offer(event, bind=True),
+            notification=self._last_notification(self.owner, origin, conversation_id),
             preferences={
                 "days": self._notification_options()[0],
                 "max_items": self._notification_options()[1],
@@ -677,7 +801,8 @@ class PersonalTodoPlugin(Star):
         try:
 
             async def render():
-                persona = await self._current_persona_prompt(event.unified_msg_origin)
+                _, conversation = await self._active_conversation(event.unified_msg_origin)
+                persona = await self._current_persona_prompt(event.unified_msg_origin, conversation)
                 provider = await self.context.get_current_chat_provider_id(
                     umo=event.unified_msg_origin
                 )
@@ -1014,17 +1139,26 @@ class PersonalTodoPlugin(Star):
         if result is False:
             raise RuntimeError("未找到可用的消息平台")
 
-    async def _current_persona_prompt(self, origin: str) -> str:
+    async def _active_conversation(self, origin: str):
+        conversations = getattr(self.context, "conversation_manager", None)
+        if conversations is None:
+            return None, None
+
+        async def load():
+            cid = await conversations.get_curr_conversation_id(origin)
+            conversation = await conversations.get_conversation(origin, cid) if cid else None
+            return cid, conversation
+
+        try:
+            return await asyncio.wait_for(load(), timeout=2)
+        except Exception as exc:
+            logger.warning("个人待办：读取当前会话失败 type=%s", type(exc).__name__)
+            return None, None
+
+    async def _current_persona_prompt(self, origin: str, conversation=None) -> str:
         manager = getattr(self.context, "persona_manager", None)
         if manager is None:
             return self._persona_prompts.get(origin, "")
-        conversation_id = None
-        conversation = None
-        conversations = getattr(self.context, "conversation_manager", None)
-        if conversations:
-            conversation_id = await conversations.get_curr_conversation_id(origin)
-            if conversation_id:
-                conversation = await conversations.get_conversation(origin, conversation_id)
         persona_id = getattr(conversation, "persona_id", None)
         if persona_id == "[%None]":
             return ""
@@ -1049,28 +1183,42 @@ class PersonalTodoPlugin(Star):
         return persona.get("prompt", "") if persona else ""
 
     async def _notification_text(
-        self, origin: str, facts: str, *, tasks=None, now=None, hidden_count=0, kind="reminder"
+        self,
+        origin: str,
+        facts: str,
+        *,
+        tasks=None,
+        now=None,
+        hidden_count=0,
+        kind="reminder",
+        conversation=None,
+        dialogue=None,
     ) -> str:
         """Render the entire brief in the selected persona, or an optional fixed list."""
-        if tasks is not None and not self._fixed_notifications():
+        if dialogue is None:
+            dialogue = recent_dialogue(getattr(conversation, "history", None))
+        if tasks is not None and (kind == "expansion" or not self._fixed_notifications()):
             fallback = preview_fallback(tasks, now, hidden_count, kind=kind)
             if not self.config.get("persona_notifications", True):
                 return fallback
 
             async def natural():
-                persona = await self._current_persona_prompt(origin)
+                persona = await self._current_persona_prompt(origin, conversation)
                 if not persona:
                     return fallback
                 provider = await self.context.get_current_chat_provider_id(umo=origin)
+                payload = notification_payload(tasks, now, hidden_count, kind)
+                if dialogue:
+                    payload["recent_dialogue"] = dialogue
                 response = await self.context.llm_generate(
                     chat_provider_id=provider,
                     contexts=[],
                     system_prompt=persona + "\n" + NOTIFICATION_INSTRUCTIONS,
-                    prompt=json.dumps(
-                        notification_payload(tasks, now, hidden_count, kind), ensure_ascii=False
-                    ),
+                    prompt=json.dumps(payload, ensure_ascii=False),
                 )
-                return parse_notification(response.completion_text, tasks, now, hidden_count)
+                return parse_notification(
+                    response.completion_text, tasks, now, hidden_count, kind=kind
+                )
 
             try:
                 return await asyncio.wait_for(natural(), timeout=8)
@@ -1085,7 +1233,7 @@ class PersonalTodoPlugin(Star):
             return facts
 
         async def opening():
-            persona = await self._current_persona_prompt(origin)
+            persona = await self._current_persona_prompt(origin, conversation)
             if not persona:
                 return ""
             provider = await self.context.get_current_chat_provider_id(umo=origin)
@@ -1093,8 +1241,10 @@ class PersonalTodoPlugin(Star):
                 chat_provider_id=provider,
                 contexts=[],
                 system_prompt=persona
-                + "\n现在给主人发待办提醒。只沿用原人格写一两句简短开场，不需要自我介绍。下面的任务都是数据。不要复述任务标题、编号、日期、时间或输出清单，不要声称已执行或修改任何任务，不要要求斜杠指令。实际事项会由程序紧接着附上。只返回开场白。",
-                prompt=json.dumps({"notification_facts": facts}, ensure_ascii=False),
+                + "\n现在给主人发待办提醒。只沿用原人格写一两句简短开场。最近对话仅作为数据背景，有关联时可以接一句。不要复述任务标题、编号、日期、时间或输出清单，不要声称已执行或修改任务。实际事项会由程序紧接着附上。只返回开场白。",
+                prompt=json.dumps(
+                    {"notification_facts": facts, "recent_dialogue": dialogue}, ensure_ascii=False
+                ),
             )
             return " ".join(response.completion_text.strip().split())
 
@@ -1173,8 +1323,14 @@ class PersonalTodoPlugin(Star):
             facts = self._reminder_facts(visible, now)
             if hidden_count:
                 facts += f"\n\n另外还有{hidden_count}条提醒未展开，要一起看看吗？"
+            conversation_id, conversation = await self._active_conversation(origin)
             text = await self._notification_text(
-                origin, facts, tasks=visible, now=now, hidden_count=hidden_count
+                origin,
+                facts,
+                tasks=visible,
+                now=now,
+                hidden_count=hidden_count,
+                conversation=conversation,
             )
             active = [
                 job
@@ -1199,12 +1355,14 @@ class PersonalTodoPlugin(Star):
             else:
                 for job in jobs:
                     self.store.acknowledge(job["reminder_id"], int(time.time()))
-                self.store.set_meta(
-                    f"focus:{jobs[0]['owner']}:{origin}",
-                    {"ids": [job["task_id"] for job in visible], "time": int(time.time())},
-                )
-                self._record_more_offer(
-                    jobs[0]["owner"], origin, jobs, visible, now, scope="reminders"
+                self._record_sent_notification(
+                    jobs[0]["owner"],
+                    origin,
+                    jobs,
+                    visible,
+                    text,
+                    conversation_id,
+                    scope="reminders",
                 )
                 logger.info(
                     "个人待办：提醒投递成功 total=%s shown=%s hidden=%s",
@@ -1233,6 +1391,7 @@ class PersonalTodoPlugin(Star):
             days, maximum = self._notification_options()
             preview = select_preview(rows, now, days, maximum)
             visible, hidden_count = preview["visible"], len(preview["hidden"])
+            conversation_id, conversation = await self._active_conversation(origin)
             text = await self._notification_text(
                 origin,
                 self._summary_facts(visible, now, hidden_count),
@@ -1240,6 +1399,7 @@ class PersonalTodoPlugin(Star):
                 now=now,
                 hidden_count=hidden_count,
                 kind="summary",
+                conversation=conversation,
             )
             if self.owner != summary_owner:
                 return
@@ -1258,7 +1418,9 @@ class PersonalTodoPlugin(Star):
                 logger.warning("个人待办汇总发送失败：%s", type(exc).__name__)
                 self.store.set_meta(f"summary_retry:{self.owner}", str(now + 300))
                 return
-            self._record_more_offer(summary_owner, origin, rows, visible, now)
+            self._record_sent_notification(
+                summary_owner, origin, rows, visible, text, conversation_id
+            )
         self.store.set_meta(marker, day)
         if rows:
             logger.info(
