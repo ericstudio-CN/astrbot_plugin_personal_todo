@@ -12,6 +12,28 @@ from pathlib import Path
 from typing import Any
 
 
+def retry_delay(attempts):
+    return min(3600, 30 * (2 ** min(max(0, attempts - 1), 7)))
+
+
+def migrate_learning(db):
+    db.executescript("""
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS learning_migrations(version INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS exam_tasks(
+            task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS learning_jobs(
+            owner TEXT, source TEXT, external_id TEXT, day TEXT,
+            payload TEXT NOT NULL, state TEXT NOT NULL, available INTEGER NOT NULL,
+            lease INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0, sent_at INTEGER,
+            PRIMARY KEY(owner,source,external_id,day));
+        CREATE TABLE IF NOT EXISTS learning_audit(
+            owner TEXT, source TEXT, external_id TEXT, day TEXT, at INTEGER, outcome TEXT);
+        INSERT OR IGNORE INTO learning_migrations VALUES(1);
+        COMMIT;
+    """)
+
+
 class TaskStore:
     """One connection, intended to be used by the plugin's single event loop."""
 
@@ -79,6 +101,8 @@ class TaskStore:
             );
             """
         )
+
+        migrate_learning(self._conn)
 
     def close(self) -> None:
         self._conn.close()
@@ -302,6 +326,12 @@ class TaskStore:
                 (now,),
             )
             self._conn.execute(
+                """UPDATE reminders SET state='cancelled',lease_until=NULL,updated_at=?
+                WHERE state IN ('pending','processing') AND task_id IN (
+                  SELECT task_id FROM exam_tasks JOIN tasks ON task_id=tasks.id WHERE due_at<=?)""",
+                (now, now),
+            )
+            self._conn.execute(
                 """UPDATE reminders SET state='pending',lease_until=NULL,updated_at=?
                 WHERE state='processing' AND lease_until<=?""",
                 (now, now),
@@ -375,7 +405,7 @@ class TaskStore:
                 return
             attempts = row["attempts"]
             exhausted = attempts >= max(1, int(max_attempts))
-            delay = min(3600, 30 * (2 ** min(max(0, attempts - 1), 7)))
+            delay = retry_delay(attempts)
             self._conn.execute(
                 """UPDATE reminders SET state=?,available_at=?,lease_until=NULL,
                 last_error=?,updated_at=? WHERE id=?""",

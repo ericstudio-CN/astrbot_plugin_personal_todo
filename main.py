@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 import time
 from collections import defaultdict
@@ -16,6 +17,7 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, StarTools, register
 
+from . import learning
 from .compat import has_dsml, infer_read_action, is_format_discussion, is_own_dsml_call
 from .conversation import CONTEXT_MARKER, TOOL_NAME, build_chat_context, recent_dialogue
 from .domain import (
@@ -38,6 +40,7 @@ from .notifications import (
     requests_all,
     select_preview,
 )
+from .recall_integration import RecallClient, intent
 from .storage import TaskStore
 
 HELP = """个人待办（仅本人私聊，北京时间）
@@ -71,12 +74,13 @@ def _integer(value, minimum: int, maximum: int, name: str) -> int:
     return result
 
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 
 
 @register("astrbot_plugin_personal_todo", "Personal Todo contributors", "个人待办与提醒", VERSION)
 class PersonalTodoPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
+        self.recall = RecallClient()
         super().__init__(context)
         self.config = config
         self.store: TaskStore | None = None
@@ -190,6 +194,22 @@ class PersonalTodoPlugin(Star):
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=99999)
     async def auto_capture(self, event: AstrMessageEvent):
         """Recognize owner notifications before ordinary chat/merger handlers."""
+        if self._owned_chat(event) and os.getenv("PERSONAL_TODO_RECALL_TOKEN"):
+            operation = learning.action(event.get_message_str())
+            if operation and self.store and not self._closing:
+                event.stop_event()
+                self.store.set_meta("origin:" + self.owner, event.unified_msg_origin)
+                reply = await learning.safe_handle(self, event, operation)
+                if self._owned_chat(event) and not self._closing:
+                    yield event.plain_result(reply)
+                return
+            query = intent(event.get_message_str())
+            if query and self.store and not self._closing:
+                event.stop_event()
+                result = await self.recall.query(*query)
+                if self._owned_chat(event) and not self._closing:
+                    yield event.plain_result(result)
+                return
         if self.config.get("conversational_mode", True):
             if (
                 self._owned_chat(event)
@@ -710,6 +730,37 @@ class PersonalTodoPlugin(Star):
             req.system_prompt += "\n本次模型能力配置未开启 tool_use，工具会被框架过滤。可以依据上方真实数据库快照回答只读查询；不能执行新增或修改，也不能输出 DSML。若需修改，说明需在模型能力中开启工具调用。"
         if not diagnostic["blocked"]:
             logger.info("个人待办：已接入当前人格对话，personal_todo 工具可用")
+
+    @filter.llm_tool(name="recall_study")
+    async def recall_study(self, event: AstrMessageEvent, action: str, course: str = "") -> str:
+        """仅在主人要求查询学习数据时使用。结果直接私发，禁止推测或补写数据。
+
+        Args:
+            action(string): today今日计划，due到期复习，progress进度，weak未掌握课程，mistakes错题，exams最近考试，status连接状态，brief简报，settings学习提醒设置，exams_upcoming考试倒计时，analysis7或analysis30仅申请分析预览，不能确认。
+            course(string): 可选课程全名，未指定留空。
+        """
+        if not self._owned_chat(event) or self._closing or not self.store:
+            return "学习查询未获授权"
+        if not isinstance(course, str) or len(course) > 120:
+            return "课程名无效"
+        if action in ("brief", "settings", "exams_upcoming", "analysis7", "analysis30"):
+            query = {
+                "brief": ("brief", ()),
+                "settings": ("settings", ()),
+                "exams_upcoming": ("exams", (course,)),
+                "analysis7": ("analysis", ("7",)),
+                "analysis30": ("analysis", ("30",)),
+            }[action]
+            result = await learning.safe_handle(self, event, query)
+        else:
+            result = await self.recall.query(action, course)
+        if not self._owned_chat(event) or self._closing:
+            return "学习查询已取消"
+        try:
+            await self._send(event.unified_msg_origin, result)
+        except Exception:
+            return "学习结果发送失败，请勿推测数据"
+        return "已私发查询结果或状态，请勿复述或推测学习数据"
 
     @filter.llm_tool(name="personal_todo")
     async def personal_todo(
@@ -1371,6 +1422,11 @@ class PersonalTodoPlugin(Star):
                     hidden_count,
                 )
         await self._daily_summary(now)
+        if os.getenv("PERSONAL_TODO_RECALL_TOKEN") and not self._closing:
+            try:
+                await learning.tick(self, now)
+            except Exception as exc:
+                logger.warning("学习同步暂不可用：%s", type(exc).__name__)
 
     async def _daily_summary(self, now: int):
         summary_owner = self.owner

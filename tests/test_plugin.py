@@ -8,6 +8,7 @@ framework and platform still require the documented deployment smoke test.
 import asyncio
 import importlib
 import json
+import os
 import sys
 import tempfile
 import types
@@ -15,6 +16,8 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
+
+import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -202,6 +205,213 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.clock.start()
         adapter.logger.reset_mock()
 
+    @patch.dict(os.environ, {"PERSONAL_TODO_RECALL_TOKEN": "x" * 43})
+    async def test_recall_owner_cache_and_revoke(self):
+        calls = []
+
+        def serve(request):
+            calls.append(request.url.path)
+            if len(calls) == 4:
+                return httpx.Response(401)
+            if request.url.path.endswith("identity"):
+                return httpx.Response(200, json={"id": "token", "course_ids": ["A"]})
+            return httpx.Response(
+                200,
+                json={
+                    "next_offset": None,
+                    "data": [{"name": "艺术史", "studied": 2, "total": 10, "mastered": 1}],
+                },
+            )
+
+        self.plugin.recall = adapter.RecallClient(httpx.MockTransport(serve))
+        for event in [Event("学习进度", sender="456"), Event("学习进度", private=False)]:
+            self.assertIn("未获授权", await self.plugin.recall_study(event, "progress"))
+        self.assertFalse(calls)
+        for expected in ("2/10", "2/10", "撤销"):
+            event = Event("我的艺术史进度怎么样？")
+            replies = [x async for x in self.plugin.auto_capture(event)]
+            self.assertTrue(event.stopped)
+            self.assertIn(expected, replies[0])
+        self.assertEqual(calls.count("/api/service/v1/progress"), 1)
+
+    @patch.dict(os.environ, {"PERSONAL_TODO_RECALL_TOKEN": "x" * 43})
+    async def test_recall_timeout(self):
+        def timeout(request):
+            raise httpx.ReadTimeout("timeout")
+
+        self.plugin.recall = adapter.RecallClient(httpx.MockTransport(timeout))
+        self.assertIn("不可用", await self.plugin.recall.query("today"))
+        self.assertEqual(self.plugin.store.list_tasks("123"), [])
+
+    async def learn(self, text):
+        event = Event(text)
+        reply = [value async for value in self.plugin.auto_capture(event)]
+        self.assertTrue(event.stopped)
+        return reply[0]
+
+    def snapshot(self):
+        return dict(
+            complete=True,
+            day="2026-11-05",
+            timezone="Asia/Shanghai",
+            courses={"art": "艺术史"},
+            items=[
+                dict(
+                    external_id="q1",
+                    course="art",
+                    status="pending",
+                    kind="due",
+                    paused=False,
+                    due="overdue",
+                    due_at="2026-11-03T00:00:00Z",
+                )
+            ],
+        )
+
+    @patch.dict(os.environ, {"PERSONAL_TODO_RECALL_TOKEN": "x" * 43})
+    async def test_learning_delivery_http_restart(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        snap = self.snapshot()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path != "/api/service/v1/reminders":
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(snap).encode())
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        class Local(httpx.AsyncHTTPTransport):
+            async def handle_async_request(self, request):
+                request.url = request.url.copy_with(port=server.server_port)
+                return await super().handle_async_request(request)
+
+        self.plugin.recall = adapter.RecallClient(Local())
+        await self.learn("每天早上八点提醒我学习。")
+        await self.plugin._tick(NOW)
+        self.context.send_message.assert_awaited_once()
+        self.assertIn("逾期 1", self.context.send_message.await_args.args[1].text)
+        self.plugin.store.close()
+        self.plugin.store = adapter.TaskStore(self.path)
+        await self.plugin._tick(NOW + 90)
+        db = self.plugin.store._conn
+        self.assertEqual(
+            db.execute("SELECT count(*) FROM learning_jobs WHERE state='sent'").fetchone()[0], 2
+        )
+        snap["items"][0]["status"] = "done"
+        await self.plugin._tick(NOW + 180)
+        self.assertEqual(
+            db.execute("SELECT state FROM learning_jobs WHERE source='recall'").fetchone()[0],
+            "done",
+        )
+        self.context.send_message.assert_awaited_once()
+        self.context.llm_generate.assert_not_awaited()
+
+    @patch.dict(os.environ, {"PERSONAL_TODO_RECALL_TOKEN": "x" * 43})
+    async def test_learning_offline_pause_retry(self):
+        snap = self.snapshot()
+        self.plugin.recall.learning = AsyncMock(return_value=snap)
+        await self.learn("开启每日学习提醒")
+        await self.learn("关闭每日简报")
+        await self.learn("暂停艺术史提醒")
+        await self.plugin._tick(NOW)
+        self.context.send_message.assert_not_awaited()
+        await self.learn("恢复艺术史提醒")
+        self.context.send_message.side_effect = [RuntimeError(), True]
+        await self.plugin._tick(NOW + 60)
+        for error in (
+            httpx.ReadTimeout("test"),
+            httpx.HTTPStatusError("test", request=Mock(), response=httpx.Response(401)),
+        ):
+            self.plugin.recall.learning.side_effect = error
+            await self.plugin._tick(NOW + 120)
+            self.plugin._next_learning = 0
+        self.assertEqual(self.context.send_message.await_count, 1)
+        self.plugin.recall.learning.side_effect = None
+        await self.plugin._tick(NOW + 240)
+        self.assertEqual(self.context.send_message.await_count, 2)
+        db = self.plugin.store._conn
+        self.assertEqual(
+            [r[0] for r in db.execute("SELECT outcome FROM learning_audit")], ["pending", "sent"]
+        )
+        snap["items"] = []
+        await self.plugin._tick(NOW + 360)
+        await self.learn("学习时区 UTC")
+        await self.learn("今天暂时不提醒")
+        await self.learn("开启每日简报")
+        await self.plugin._tick(NOW + 8 * 3600)
+        self.assertEqual(self.context.send_message.await_count, 2)
+        self.context.send_message.side_effect = None
+        await self.plugin._tick(NOW + 86400)
+        self.assertEqual(self.context.send_message.await_count, 2)  # 04:00 UTC
+        await self.plugin._tick(NOW + 86400 + 4 * 3600)
+        self.assertEqual(self.context.send_message.await_count, 3)
+
+    @patch.dict(os.environ, {"PERSONAL_TODO_RECALL_TOKEN": "x" * 43})
+    async def test_explicit_exam(self):
+        self.assertIn("没有", await self.learn("距离英语考试还有多久？"))
+        tasks, _ = self.plugin.store.add_tasks(
+            "123",
+            "qq:private:123",
+            "exam",
+            [
+                dict(
+                    title="英语考试",
+                    due_at=NOW + 86400,
+                    due_precision="datetime",
+                    importance="high",
+                    importance_reason="",
+                    source_excerpt="",
+                    reminder_times=[NOW + 3600],
+                )
+            ],
+            NOW,
+        )
+        await self.learn("标记考试 #" + str(tasks[0]["id"]))
+        self.assertIn("还有 1 天", await self.learn("距离英语考试还有多久？"))
+        self.assertEqual(self.plugin.store.claim_due(NOW + 86401), [])
+        self.assertFalse(
+            adapter.learning.exams(self.plugin.store._conn, "123", NOW + 86401, adapter.LOCAL_TZ)
+        )
+
+    @patch.dict(os.environ, {"PERSONAL_TODO_RECALL_TOKEN": "x" * 43})
+    async def test_analysis_owner_confirmation(self):
+        client = AsyncMock(
+            return_value=dict(
+                ticket="example",
+                courses=["艺术史"],
+                since="a",
+                until="b",
+                model="mock",
+                mode="fast",
+                ceiling=100,
+                warning="",
+                sources=["progress"],
+            )
+        )
+        self.plugin.recall.learning = client
+        self.assertIn("费用", await self.learn("分析我最近七天的学习情况。"))
+        client.assert_awaited_once()
+        for event in (Event("确认付费分析", sender="456"), Event("确认付费分析", private=False)):
+            self.assertFalse([x async for x in self.plugin.auto_capture(event)])
+        client.return_value = dict.fromkeys(
+            ["analysis", "inference", "weaknesses", "errors", "practice", "suggestions"], "模拟"
+        )
+        self.assertIn("模拟", await self.learn("确认付费分析"))
+        self.assertIn("没有有效", await self.learn("确认付费分析"))
+        self.assertEqual(client.await_count, 2)
+
     async def asyncTearDown(self):
         await self.plugin.terminate()
         self.clock.stop()
@@ -370,7 +580,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_status_reports_version_and_auto_default_for_existing_config(self):
         result = await self.command("/待办 状态")
-        self.assertIn("v0.4.1", result)
+        self.assertIn("v0.5.0", result)
         self.assertIn("私聊自动识别：开启", result)
 
     def add_due_task(
