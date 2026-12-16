@@ -81,6 +81,27 @@
     "type": "int",
     "default": 90
   },
+  "image_generation": {
+    "type": "object",
+    "description": "图像生成",
+    "hint": "独立的手动生图 API，仅供主人 QQ 私聊使用。",
+    "items": {
+      "enabled": {"type": "bool", "description": "启用手动生图", "default": false},
+      "allow_owner": {"type": "bool", "description": "允许主人调用", "default": true, "hint": "主人沿用上方 owner_qq，关闭后所有人均不可调用。"},
+      "base_url": {"type": "string", "description": "API 根地址", "default": "", "hint": "例如 https://api.openai.com/v1 或完整的 HTTPS 图片生成接口。"},
+      "api_key": {"type": "string", "description": "API Key", "default": "", "hint": "仅填写密钥，自动添加 Bearer 前缀。"},
+      "model": {"type": "string", "description": "模型 ID", "default": "", "hint": "填写生图服务提供的模型名称。"},
+      "size_label": {"type": "string", "description": "尺寸标签", "default": "1K 方图", "hint": "便于辨认的备注，实际请求使用下方宽度和高度。"},
+      "width": {"type": "int", "description": "图片宽度（像素）", "default": 1024},
+      "height": {"type": "int", "description": "图片高度（像素）", "default": 1024},
+      "quality": {"type": "string", "description": "图片质量", "options": ["", "auto", "low", "medium", "high", "standard", "hd"], "default": "", "hint": "留空沿用服务默认值。"},
+      "response_format": {"type": "string", "description": "返回格式", "options": ["", "b64_json", "url"], "default": "", "hint": "留空自动解析。官方 GPT Image 自动省略此参数。"},
+      "timeout_seconds": {"type": "int", "description": "请求超时（秒）", "default": 120, "hint": "5～600，含图片下载。"},
+      "custom_headers": {"type": "text", "description": "自定义请求头（JSON 对象）", "default": "{}", "hint": "仅随生成请求发送，例如 {\"X-Project\":\"personal\"}。"},
+      "commands": {"type": "list", "description": "触发指令", "default": ["/画图", "/自拍"], "hint": "每项一条，以 / 开头。修改后以此列表为准，请避免与其他插件指令重名。"},
+      "daily_limit": {"type": "int", "description": "每日生成额度", "default": 5, "hint": "0～100 次，北京时间零点重置。0 表示暂停，已提交的失败请求也计入。"}
+    }
+  },
   "max_image_mb": {
     "description": "每张图片最大大小（MB）",
     "type": "int",

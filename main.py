@@ -29,6 +29,7 @@ from .domain import (
     parse_extraction,
     validate_clock,
 )
+from .manual_image import ImageError, ManualImages, match_command
 from .media import MediaError, image_data_uri
 from .notifications import (
     NOTIFICATION_INSTRUCTIONS,
@@ -74,13 +75,14 @@ def _integer(value, minimum: int, maximum: int, name: str) -> int:
     return result
 
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 
 
 @register("astrbot_plugin_personal_todo", "Personal Todo contributors", "个人待办与提醒", VERSION)
 class PersonalTodoPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         self.recall = RecallClient()
+        self.manual_images = ManualImages()
         super().__init__(context)
         self.config = config
         self.store: TaskStore | None = None
@@ -190,6 +192,40 @@ class PersonalTodoPlugin(Star):
             if isinstance(configured, list):
                 prefixes.extend(p for p in configured if isinstance(p, str) and p)
         return any(raw_text.startswith(prefix) for prefix in prefixes)
+
+    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=110000)
+    async def manual_image(self, event: AstrMessageEvent):
+        """Handle explicit slash commands before Recall, the merger and normal chat."""
+        if event.get_platform_name() != "aiocqhttp" or not event.is_private_chat():
+            return
+        config = self.config.get("image_generation", {})
+        raw = "".join(part.text for part in event.get_messages() if isinstance(part, Comp.Plain))
+        prompt = match_command(raw or event.get_message_str(), config)
+        if prompt is None:
+            return
+        event.stop_event()
+        if event.get_extra("chat_merger_merged", False):
+            return
+        owner = self.owner
+        try:
+            if not self._owned_chat(event):
+                raise ImageError("仅限配置的主人私聊使用。")
+            if self._closing or not self.store:
+                raise ImageError("插件正在重载，请稍后再试。")
+            data = await self.manual_images.run(
+                config, prompt, owner, self.store, self._source_key(event, raw), int(time.time())
+            )
+            image = await asyncio.to_thread(Comp.Image.fromBytes, data)
+            result = event.chain_result([image])
+        except ImageError as exc:
+            result = event.plain_result(str(exc))
+        except Exception as exc:
+            logger.warning("手动生图失败 type=%s", type(exc).__name__)
+            result = event.plain_result("生图处理失败，未自动重试。")
+        if not self._closing and owner == self.owner:
+            event.set_result(result)
+            # A newly assigned MessageEventResult defaults to CONTINUE in AstrBot.
+            event.stop_event()
 
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=99999)
     async def auto_capture(self, event: AstrMessageEvent):
