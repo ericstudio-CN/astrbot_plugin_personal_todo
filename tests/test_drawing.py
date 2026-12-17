@@ -11,6 +11,84 @@ drawing = adapter.drawing
 
 
 class DrawingTests(unittest.IsolatedAsyncioTestCase):
+    async def pipeline_case(self, mode):
+        await self.configure(speed=mode, transport="batch")
+        started = asyncio.Event()
+        first = asyncio.Event()
+        log = []
+
+        async def model(**kwargs):
+            if mode == "极速":
+                await asyncio.wait_for(started.wait(), 1)
+            p = kwargs["prompt"]
+            if p == "second":
+                await asyncio.wait_for(first.wait(), 1)
+            log.append(p)
+            return base.NS(completion_text=p + " improved")
+
+        self.model.text_chat.side_effect = model
+
+        async def api(client, url, headers, method="GET", body=None):
+            path = url.path
+            if path == "/health":
+                return dict(batch_protocol="qwen-fifo-1", pipeline_protocol="qwen-feed-1")
+            if path.endswith("/pipelines"):
+                log.append("begin")
+                started.set()
+                return body
+            if "/pipelines/" in path:
+                index = int(path.split("/")[-1])
+                log.append(body["prompts"][0])
+                return dict(index=index, accepted=1)
+            if method == "POST":
+                if path.endswith("/0"):
+                    first.set()
+                return {"ok": True}
+            if path.endswith("/1") and "second improved" not in log:
+                await asyncio.sleep(0.01)
+            return {"data": [{"b64_json": fx.ENCODED}], "gpu_seconds": 12}
+
+        with patch.object(drawing, "api", side_effect=api):
+            result = await self.finish(await self.submit("/增强画图 first 增强画图 second"))
+        self.assertEqual(result, [[fx.PNG]] * 2)
+        self.assertEqual(log.count("begin"), 1)
+        self.assertLess(log.index("first improved"), log.index("second"))
+        self.assertIsNone(self.plugin.draw_queue.checkpoint())
+        return log
+
+    async def test_pipeline_fast(self):
+        self.assertEqual((await self.pipeline_case("极速"))[0], "begin")
+
+    async def test_pipeline_balanced(self):
+        self.assertEqual((await self.pipeline_case("均衡"))[:2], ["first", "begin"])
+
+    async def test_paused_does_not_resubmit(self):
+        await self.configure(transport="batch", speed="极速")
+        starts = []
+
+        async def api(client, url, headers, method="GET", body=None):
+            if url.path == "/health":
+                return dict(batch_protocol="qwen-fifo-1", pipeline_protocol="qwen-feed-1")
+            if url.path.endswith("/pipelines"):
+                starts.append(body)
+                return body
+            if "/pipelines/" in url.path:
+                return dict(index=0, accepted=1)
+            if method == "POST":
+                return {"ok": True}
+            return replies.pop(0)
+
+        replies = [dict(done=0, total=1, state="paused", resuming=True), self.response]
+        self.response["data"][0]["b64_json"] = fx.ENCODED
+        with (
+            patch.object(drawing, "api", side_effect=api),
+            patch.object(asyncio, "sleep", AsyncMock()),
+        ):
+            result = await self.finish(await self.submit("/增强画图 test"))
+        self.assertEqual(result, [[fx.PNG]])
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(len(self.plugin.draw_queue.quota(self.plugin.owner)["keys"]), 1)
+
     async def test_speed_command_parallel_and_receipt(self):
         await self.configure(input_rate=1.0, output_rate=2.0, receipt=True, transport="batch")
         self.assertIn("极速", (await self.submit("/绘图模式 极速")).result)

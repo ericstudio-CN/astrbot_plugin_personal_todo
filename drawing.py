@@ -10,6 +10,7 @@ import time
 import zlib
 from datetime import datetime
 from types import SimpleNamespace
+from uuid import uuid4
 
 import astrbot.api.message_components as Comp
 import httpx
@@ -250,7 +251,7 @@ async def supports(client, url, headers, mode):
     try:
         health = await api(client, url.copy_with(path="/health"), headers)
         if health.get("batch_protocol") == "qwen-fifo-1":
-            return True
+            return "pipeline" if health.get("pipeline_protocol") == "qwen-feed-1" else True
     except Exception:
         pass
     if mode == "batch":
@@ -300,7 +301,16 @@ class Queue:
                     raise ImageError("可用模式：经济、均衡、极速。")
                 cfg["speed"] = speed
             speed = cfg["speed"]
-            reply = f"当前{speed}模式，同时增强最多 {LANES[speed]} 组。GPU 在增强完成后启动。"
+            policy = {
+                "经济": "全部提示词就绪后启动 GPU",
+                "均衡": "首份就绪后启动 GPU",
+                "极速": "GPU 加载与增强并行",
+            }[speed]
+            reply = f"当前{speed}模式，同时增强最多 {LANES[speed]} 组。{policy}。" + (
+                "需 Modal v0.5，等词 30 秒后释放，后续到达自动续跑。旧接口等全部增强完成。"
+                if speed != "经济"
+                else ""
+            )
         if args:
             await self.p.enhancer.manage("save", dict(data=data))
         return reply
@@ -436,7 +446,7 @@ class Queue:
             msg = j.event.plain_result(msg)
         await asyncio.wait_for(j.event.send(msg), 30)
 
-    async def prepare(self, j):
+    async def prepare(self, j, feed=None):
         lanes = LANES[j.meter["mode"]]
         prompts = []
         sem = asyncio.Semaphore(lanes)
@@ -447,15 +457,22 @@ class Queue:
                 return await expand(self.p.enhancer, j.data, j.event.unified_msg_origin, g, j.meter)
 
         groups = j.groups
-        split = lanes == 3 and len(groups) == 1 and groups[0].spread and groups[0].count > 1
+        split = (
+            (lanes == 3 or feed is not None)
+            and len(groups) == 1
+            and groups[0].spread
+            and groups[0].count > 1
+        )
         if split:
             original = groups[0]
-            size = min(3, original.count)
+            size = min(lanes, original.count)
             groups = [
                 SimpleNamespace(
                     **{
                         **vars(original),
-                        "count": original.count // size + int(k < original.count % size),
+                        "count": (1 if k == 0 else original.count - 1)
+                        if lanes == 2
+                        else original.count // size + int(k < original.count % size),
                         "hint": {"扩散侧重（只调整未限定细节）": hint},
                     }
                 )
@@ -472,8 +489,10 @@ class Queue:
                     for value in values:
                         normalized = "".join(value.split()).casefold()
                         if normalized in seen:
-                            raise ImageError("并行扩散出现重复内容，未提交绘图。")
+                            raise ImageError("并行扩散出现重复内容，停止后续绘图。")
                         seen.add(normalized)
+                if feed and g.kind != "text":
+                    await feed(values)
                 if getattr(g, "fallback", False):
                     await self.send(j, f"第 {index} 组增强失败，按原文绘图。")
                 elif g.kind == "text" or g.echo and g.kind == "draw":
@@ -490,6 +509,87 @@ class Queue:
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def pipeline(self, j):
+        """Negotiate once. Only fall back before any GPU request."""
+        if not j.total or j.meter["mode"] == "经济" or not any(g.kind == "draw" for g in j.groups):
+            return False
+        url, headers, _ = request_config(j.image, "check")
+        async with batch_client(j.image) as client:
+            j.protocol = await supports(client, url, headers, j.data["settings"]["transport"])
+            if j.protocol != "pipeline":
+                logger.info("绘图 #%s 未启用动态接口，使用兼容流程", j.id)
+                return False
+            if self.checkpoint():
+                raise ImageError("有待恢复任务，请先 /恢复绘图 或 /取消绘图。")
+            root = url.copy_with(path="/v1/images/pipelines")
+            batch = url.copy_with(path="/v1/images/batches")
+            job = uuid4().hex
+            fed = 0
+            reader = None
+            starter = None
+
+            async def begin():
+                self.charge(j, j.total)
+                j.job = job
+                self.checkpoint(j)
+                result = await api(client, root, headers, "POST", dict(job=job, total=j.total))
+                if result.get("job") != job:
+                    raise ImageError("流水线任务编号不一致。")
+                logger.info("绘图 #%s %s模式 GPU 作业已提交", j.id, j.meter["mode"])
+
+            async def feed(values):
+                nonlocal starter, reader, fed
+                self.check(j)
+                if starter is None:
+                    starter = asyncio.create_task(begin())
+                await asyncio.shield(starter)
+                self.check(j)
+                result = await api(
+                    client,
+                    root.copy_with(path=f"{root.path}/{job}/{fed}"),
+                    headers,
+                    "POST",
+                    dict(prompts=values),
+                )
+                if result.get("index") != fed or result.get("accepted") != len(values):
+                    raise ImageError("提示词追加未确认。")
+                fed += len(values)
+                j.fed = fed
+                self.checkpoint(j)
+                logger.info("绘图 #%s 提示词就绪 %s/%s", j.id, fed, j.total)
+                if reader is None:
+                    reader = asyncio.create_task(self.poll(j, client, batch, headers, job))
+
+            try:
+                if j.meter["mode"] == "极速":
+                    starter = asyncio.create_task(begin())
+                await self.prepare(j, feed)
+                if fed != j.total or reader is None:
+                    raise ImageError("流水线输入数量不匹配。")
+                await reader
+                return True
+            finally:
+                if starter:
+                    await asyncio.gather(starter, return_exceptions=True)
+                if reader and not reader.done():
+                    reader.cancel()
+                    await asyncio.gather(reader, return_exceptions=True)
+                elif reader and not reader.cancelled():
+                    reader.exception()
+                if fed < j.total and hasattr(j, "job"):
+                    try:
+                        await api(
+                            client,
+                            batch.copy_with(path=f"{batch.path}/{job}/cancel"),
+                            headers,
+                            "POST",
+                        )
+                        if fed == 0 or j.cancel:
+                            j.cancel = True
+                            self.checkpoint(j)
+                    except Exception:
+                        logger.warning("绘图 #%s 无法确认停止，保留进度", j.id)
 
     async def receipt(self, j):
         try:
@@ -515,6 +615,9 @@ class Queue:
                     return
                 self.check(j)
                 j.stage = "增强"
+                if await asyncio.wait_for(self.pipeline(j), 3900):
+                    await self.receipt(j)
+                    return
                 prompts = await self.prepare(j)
                 if prompts:
                     await self.images(j, prompts)
@@ -538,8 +641,10 @@ class Queue:
         timeout = number(j.image, "timeout_seconds", 120, 5, 600)
         j.stage = "生图"
         async with batch_client(j.image) as client:
-            if len(prompts) > 1 and await supports(
-                client, url, headers, j.data["settings"]["transport"]
+            if len(prompts) > 1 and (
+                j.protocol
+                if hasattr(j, "protocol")
+                else await supports(client, url, headers, j.data["settings"]["transport"])
             ):
                 if self.checkpoint():
                     raise ImageError("上次任务尚未结束，请先 /恢复绘图 或 /取消绘图。")
@@ -589,6 +694,24 @@ class Queue:
                         await asyncio.sleep(2**attempt)
                 if "data" not in state:
                     ready = state.get("done")
+                    if (
+                        state.get("state") == "paused"
+                        and ready == j.done
+                        and state.get("total") == j.total
+                    ):
+                        if not hasattr(j, "fed") and not state.get("resuming"):
+                            raise ImageError(
+                                "GPU 已释放，没有可取的下一张。可用 /取消绘图 结束剩余任务。"
+                            )
+                        j.stage = (
+                            "等待 GPU 续跑" if state.get("resuming") else "GPU 已释放，等待提示词"
+                        )
+                        await asyncio.sleep(3)
+                        continue
+                    if state.get("state") in ("cancelled", "expired") and ready == j.done:
+                        j.cancel = True
+                        self.checkpoint(j)
+                        raise ImageError("原作业已停止或等待超时，已取完可用图片。")
                     if (
                         state.get("state") != "running"
                         or state.get("total") != j.total

@@ -76,7 +76,7 @@ def _integer(value, minimum: int, maximum: int, name: str) -> int:
     return result
 
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 
 
 def _agent_hook(name, priority):
@@ -264,6 +264,7 @@ class PersonalTodoPlugin(Star):
                 groups = drawing.parse(raw, config, settings)
                 if groups and (
                     len(groups) > 1
+                    or (kind=="draw" and settings["settings"]["speed"]=="极速" and settings["settings"]["transport"]!="legacy")
                     or groups[0].count > 1
                     or groups[0].spread
                     or groups[0].echo

@@ -229,6 +229,7 @@ def instructions(data, image, listing=False):
         aliases = image.get("commands", ["/画图", "/自拍"])
         lines = [
             "绘图帮助",
+            "Modal v0.5：经济等全部，均衡首份启动，极速同步预加载。等词 30 秒自动释放，来词后续跑。",
             f"/绘图模式 经济 / 均衡 / 极速（当前{cfg['speed']}，分别允许 1/2/3 路增强）",
             "/绘图费用 开启 或 关闭　按设置的单价估算 LLM 和 GPU 费用",
             "原图指令：" + "、".join(aliases),
