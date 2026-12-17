@@ -11,6 +11,27 @@ drawing = adapter.drawing
 
 
 class DrawingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_standard_spread_alias(self):
+        data = await self.configure(default_spread="强扩散")
+        groups = drawing.parse(
+            "/增强画图 3 标准扩散 返回提示词 雨后校园 增强画图 2 星空 扩散",
+            self.settings,
+            data,
+        )
+        self.assertEqual(
+            [(g.prompt, g.spread) for g in groups], [("雨后校园", "扩散"), ("星空", "扩散")]
+        )
+        self.assertTrue(groups[0].echo)
+        for raw in ["/画图 标准扩散 雨景", "/增强画图 “标准扩散” 雨景", "/增强画图 标准扩散效果"]:
+            self.assertEqual(
+                drawing.parse(raw, self.settings, data)[0].prompt, raw.split(" ", 1)[1]
+            )
+        self.model.text_chat.return_value = base.NS(completion_text='["细雨","小雨","阵雨"]')
+        result = await self.finish(await self.submit("/补充提示词 3 标准扩散 雨景"))
+        self.assertEqual(len(result), 3)
+        self.assertEqual(self.model.text_chat.await_args.kwargs["prompt"], "雨景")
+        self.assertFalse(self.calls)
+
     async def pipeline_case(self, mode):
         await self.configure(speed=mode, transport="batch")
         started = asyncio.Event()

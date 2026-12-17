@@ -48,6 +48,7 @@ FLAGS = (
     "全部返回提示词",
     "全部提示词返回",
     "扩散",
+    "标准扩散",
     "轻度扩散",
     "强扩散",
     "不扩散",
@@ -93,7 +94,7 @@ def parse(raw, image, data):
             elif "返回" in word:
                 g.echo = True
             else:
-                g.spread = word
+                g.spread = "扩散" if word == "标准扩散" else word
         else:
             if g.parts:
                 g.parts.append(raw[g.end : token.start()] or " ")
