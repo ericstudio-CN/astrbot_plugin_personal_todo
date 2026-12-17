@@ -8,6 +8,7 @@ import ipaddress
 import json
 import re
 import socket
+import time
 from datetime import datetime
 
 import httpx
@@ -178,7 +179,7 @@ class ManualImages:
     def __init__(self):
         self.lock = asyncio.Lock()
 
-    async def run(self, config, prompt, owner, store, message_key, now):
+    async def run(self, config, prompt, owner, store, message_key, now, *, optimize=None):
         if config.get("allow_owner", True) is not True:
             raise ImageError("主人手动生图权限已关闭。")
         if self.lock.locked():
@@ -198,6 +199,11 @@ class ManualImages:
                 raise ImageError("这条生图指令已经处理过了。")
             if len(keys) >= limit:
                 raise ImageError("今天的手动生图额度已用完。")
+            if optimize:
+                request[2]["prompt"] = await optimize()
+                submitted = datetime.fromtimestamp(time.time(), LOCAL_TZ).date().isoformat()
+                if submitted != day:
+                    day, keys = submitted, []
             store.set_meta(quota_key, {"day": day, "keys": [*keys, message_key]})
             try:
                 return await asyncio.wait_for(generate(*request), timeout=timeout)

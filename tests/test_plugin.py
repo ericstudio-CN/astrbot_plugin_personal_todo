@@ -82,6 +82,8 @@ def load_adapter():
         command=unchanged_decorator,
         event_message_type=unchanged_decorator,
         on_llm_request=unchanged_decorator,
+        on_agent_begin=unchanged_decorator,
+        on_agent_done=unchanged_decorator,
         on_decorating_result=unchanged_decorator,
         llm_tool=unchanged_decorator,
         EventMessageType=types.SimpleNamespace(PRIVATE_MESSAGE="private-message"),
@@ -580,7 +582,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_status_reports_version_and_auto_default_for_existing_config(self):
         result = await self.command("/待办 状态")
-        self.assertIn("v0.5.1", result)
+        self.assertIn("v0.6.0", result)
         self.assertIn("私聊自动识别：开启", result)
 
     def add_due_task(

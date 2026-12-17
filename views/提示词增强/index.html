@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>提示词增强</title><link rel="stylesheet" href="./style.css"></head>
+<body>
+<header><div><h1>提示词增强</h1><span id="status" role="status">正在读取设置…</span></div>
+<button id="save" class="primary" disabled>保存设置</button></header>
+<nav><a href="#config">模型设置</a><a href="#library">模板</a><a href="#auto">自主绘图</a><a href="#test">测试</a><a href="#logs">诊断</a></nav>
+<main id="main" hidden>
+<section id="config"><h2>模型设置</h2>
+<div class="grid">
+<label class="tick"><input type="checkbox" id="enabled">启用提示词增强</label>
+<label>失败策略<select id="failure"><option value="original">使用原文继续绘图</option><option value="stop">停止绘图</option></select></label>
+<label>增强模型<select id="provider"></select></label><label>备用模型<select id="backup"></select></label>
+<label>默认模式<select id="mode"><option value="template">模板增强</option><option value="free">自由增强</option></select></label>
+<label>默认模板<select id="default_id"></select></label>
+</div>
+<details><summary>高级参数与日志</summary><div class="grid">
+<label>Temperature<input id="temperature" type="number" min="0" max="2" step="0.1"></label>
+<label>最大输出 Tokens<input id="tokens" type="number" min="1" max="32768"></label>
+<label>每个模型的超时（秒）<input id="timeout" type="number" min="1" max="180"></label>
+<label class="tick"><input id="logging" type="checkbox">记录增强诊断</label>
+<label class="tick"><input id="details" type="checkbox">记录详细提示词（含私人描述）</label>
+</div></details>
+<div class="actions"><button id="connect">测试主模型连接</button><button id="refresh">刷新模型</button><span id="connection"></span></div></section>
+<section id="library"><div class="actions"><h2>提示词模板</h2><button id="new">新增模板</button></div>
+<div id="cards"></div>
+<div class="grid"><label>模板名称<input id="name" maxlength="40"></label><label>简短说明<input id="description" maxlength="200"></label></div>
+<label>系统提示词<textarea id="system" rows="13" maxlength="24000"></textarea></label>
+<div class="actions"><label class="tick"><input id="active" type="checkbox">启用</label>
+<button id="default">设为默认</button><button id="duplicate">复制模板</button>
+<button id="restore">恢复内置内容</button><button id="remove" class="danger">删除</button></div>
+<small id="dates"></small></section>
+<section id="auto"><h2>自主绘图</h2><label class="tick"><input type="checkbox" id="autoSwitch">增强 CompanionV2 自主文生图</label>
+<div class="grid"><label>增强模式<select id="auto_mode"><option value="default">跟随默认</option><option value="template">指定模板</option><option value="free">自由增强</option></select></label>
+<label>自主绘图模板<select id="auto_id"></select></label>
+<label class="tick"><input type="checkbox" id="role">允许使用已有角色状态</label>
+<label class="tick"><input type="checkbox" id="scene">允许使用场景与最近三条对话</label></div></section>
+<section id="test"><h2>提示词测试</h2><p>使用页面当前草稿，只调用文本模型。测试会产生模型用量。</p>
+<div class="grid"><label>测试模型<select id="testModel"></select></label><label>增强方式<select id="testMode"></select></label>
+<label>原始提示词<textarea id="input" rows="8" maxlength="4000" placeholder="输入画面描述"></textarea></label>
+<label>增强结果<textarea id="output" readonly rows="8"></textarea></label></div>
+<div class="actions"><button id="run" class="primary">开始增强</button><button id="again">重新生成</button><button id="copy">复制结果</button></div>
+<p id="stats" role="status"></p></section>
+<section id="logs"><div class="actions"><h2>近期诊断</h2><button id="reload">刷新诊断</button></div>
+<div id="history"></div></section></main>
+<dialog id="confirm"><p id="question"></p><form method="dialog" class="actions"><button value="no">取消</button><button value="yes" class="danger">确认</button></form></dialog>
+<script type="module" src="./app.js"></script></body></html>

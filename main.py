@@ -17,7 +17,7 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, StarTools, register
 
-from . import learning
+from . import auto_prompt, learning, prompt_settings
 from .compat import has_dsml, infer_read_action, is_format_discussion, is_own_dsml_call
 from .conversation import CONTEXT_MARKER, TOOL_NAME, build_chat_context, recent_dialogue
 from .domain import (
@@ -29,6 +29,7 @@ from .domain import (
     parse_extraction,
     validate_clock,
 )
+from .enhancement import Enhancer
 from .manual_image import ImageError, ManualImages, match_command
 from .media import MediaError, image_data_uri
 from .notifications import (
@@ -75,7 +76,12 @@ def _integer(value, minimum: int, maximum: int, name: str) -> int:
     return result
 
 
-VERSION = "0.5.1"
+VERSION = "0.6.0"
+
+
+def _agent_hook(name, priority):
+    hook = getattr(filter, name, None)
+    return hook(priority=priority) if hook else lambda handler: handler
 
 
 @register("astrbot_plugin_personal_todo", "Personal Todo contributors", "个人待办与提醒", VERSION)
@@ -91,6 +97,14 @@ class PersonalTodoPlugin(Star):
         self.model_lock = asyncio.Lock()
         self._closing = False
         self._persona_prompts: dict[str, str] = {}
+        self.enhancer = Enhancer(self)
+        if hasattr(context, "register_web_api"):
+            context.register_web_api(
+                "/astrbot_plugin_personal_todo/enhancement",
+                self.enhancer.web,
+                ["POST"],
+                "提示词增强配置与测试",
+            )
 
     @property
     def owner(self) -> str:
@@ -131,6 +145,7 @@ class PersonalTodoPlugin(Star):
 
     async def terminate(self):
         self._closing = True
+        await self.enhancer.close()
         if self.worker:
             self.worker.cancel()
             try:
@@ -193,35 +208,121 @@ class PersonalTodoPlugin(Star):
                 prefixes.extend(p for p in configured if isinstance(p, str) and p)
         return any(raw_text.startswith(prefix) for prefix in prefixes)
 
-    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=110000)
+    @_agent_hook("on_agent_begin", priority=-2000000)
+    async def prepare_image_turn(self, event: AstrMessageEvent, run_context):
+        try:
+            auto_prompt.install(self, event, run_context)
+        except Exception as exc:
+            logger.warning("自主增强未加载 type=%s", type(exc).__name__)
+
+    @_agent_hook("on_agent_done", priority=2000000)
+    async def finish_image_turn(self, event: AstrMessageEvent, run_context, response):
+        auto_prompt.restore(event)
+
+    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=300000)
     async def manual_image(self, event: AstrMessageEvent):
         """Handle explicit slash commands before Recall, the merger and normal chat."""
         if event.get_platform_name() != "aiocqhttp" or not event.is_private_chat():
             return
         config = self.config.get("image_generation", {})
         raw = "".join(part.text for part in event.get_messages() if isinstance(part, Comp.Plain))
-        prompt = match_command(raw or event.get_message_str(), config)
-        if prompt is None:
+        raw = raw or event.get_message_str()
+        action = prompt_settings.command(raw)
+        prompt = match_command(raw, config)
+        if prompt is None and not action:
             return
         event.stop_event()
         if event.get_extra("chat_merger_merged", False):
             return
         owner = self.owner
+        report = None
+        stage = "增强" if action else "图像生成"
         try:
             if not self._owned_chat(event):
                 raise ImageError("仅限配置的主人私聊使用。")
             if self._closing or not self.store:
                 raise ImageError("插件正在重载，请稍后再试。")
-            data = await self.manual_images.run(
-                config, prompt, owner, self.store, self._source_key(event, raw), int(time.time())
-            )
-            image = await asyncio.to_thread(Comp.Image.fromBytes, data)
-            result = event.chain_result([image])
+            if config.get("allow_owner", True) is not True:
+                raise ImageError("主人手动生图权限已关闭。")
+            kind, name, prompt = action or ("raw", "", prompt)
+            if kind in ("text", "draw") and not prompt.strip():
+                raise ImageError(
+                    "请输入绘图描述，例如 /增强画图 雨后街道 或 /补充提示词 @自由 雨后街道。"
+                )
+            if kind in ("help", "list"):
+                result = event.plain_result(
+                    prompt_settings.instructions(self.enhancer.read(), config, kind == "list")
+                )
+            elif kind == "text":
+                if not config.get("enabled"):
+                    raise ImageError("请先开启手动生图权限。")
+                key = self._source_key(event, raw)
+                if key in self.enhancer.recent:
+                    raise ImageError("这条增强指令已经处理过了。")
+                self.enhancer.recent.append(key)
+                report = await self.enhancer.enhance(
+                    self.enhancer.read(),
+                    prompt,
+                    source="仅增强",
+                    origin=event.unified_msg_origin,
+                    mode="template" if name else "default",
+                    name=name,
+                )
+                result = event.plain_result(report["enhanced"] or report["error"])
+            else:
+                if not config.get("enabled"):
+                    raise ImageError("手动生图已关闭。")
+
+                snapshot = dict(config)
+
+                async def optimize():
+                    nonlocal report, stage
+                    report = await self.enhancer.enhance(
+                        self.enhancer.read(),
+                        prompt,
+                        source="手动绘图",
+                        origin=event.unified_msg_origin,
+                        mode="template" if name else "default",
+                        name=name,
+                    )
+                    if not report["success"] and not report["fallback"]:
+                        raise ImageError(report["error"])
+                    live = self.config.get("image_generation", {})
+                    if self._closing or not self._owned_chat(event) or live != snapshot:
+                        raise ImageError("生图授权已改变。")
+                    stage = "图像生成"
+                    final = report["enhanced"] or prompt
+                    self.enhancer.record(report, "提交绘图", final)
+                    return final
+
+                data = await self.manual_images.run(
+                    config,
+                    prompt,
+                    owner,
+                    self.store,
+                    self._source_key(event, raw),
+                    int(time.time()),
+                    optimize=optimize if kind == "draw" else None,
+                )
+                stage = "图片发送"
+                image = await asyncio.to_thread(Comp.Image.fromBytes, data)
+                chain = [image]
+                if report and report["fallback"]:
+                    chain.insert(0, Comp.Plain("增强失败，已按原始提示词绘图。"))
+                result = event.chain_result(chain)
+                if report and not self._closing and owner == self.owner:
+                    await asyncio.wait_for(event.send(result), timeout=30)
+                    self.enhancer.record(report, "图片已交给平台")
+                    return
         except ImageError as exc:
+            if report and stage != "增强":
+                self.enhancer.record({**report, "error": str(exc)}, stage + "失败")
             result = event.plain_result(str(exc))
         except Exception as exc:
+            if report:
+                self.enhancer.record({**report, "error": type(exc).__name__}, stage + "失败")
             logger.warning("手动生图失败 type=%s", type(exc).__name__)
-            result = event.plain_result("生图处理失败，未自动重试。")
+            result = event.plain_result(stage + "处理失败，未自动重试。")
         if not self._closing and owner == self.owner:
             event.set_result(result)
             # A newly assigned MessageEventResult defaults to CONTINUE in AstrBot.
