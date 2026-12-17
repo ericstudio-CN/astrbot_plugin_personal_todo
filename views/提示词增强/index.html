@@ -4,7 +4,7 @@
 <body>
 <header><div><h1>提示词增强</h1><span id="status" role="status">正在读取设置…</span></div>
 <button id="save" class="primary" disabled>保存设置</button></header>
-<nav><a href="#config">模型设置</a><a href="#library">模板</a><a href="#auto">自主绘图</a><a href="#test">测试</a><a href="#logs">诊断</a></nav>
+<nav><a href="#config">模型设置</a><a href="#library">模板</a><a href="#auto">自主绘图</a><a href="#batch">连续绘图</a><a href="#test">测试</a><a href="#logs">诊断</a></nav>
 <main id="main" hidden>
 <section id="config"><h2>模型设置</h2>
 <div class="grid">
@@ -19,7 +19,7 @@
 <label>最大输出 Tokens<input id="tokens" type="number" min="1" max="32768"></label>
 <label>每个模型的超时（秒）<input id="timeout" type="number" min="1" max="180"></label>
 <label class="tick"><input id="logging" type="checkbox">记录增强诊断</label>
-<label class="tick"><input id="details" type="checkbox">记录详细提示词（含私人描述）</label>
+<label class="tick"><input id="details" type="checkbox">附加记录原文及提交内容（增强结果始终记录）</label>
 </div></details>
 <div class="actions"><button id="connect">测试主模型连接</button><button id="refresh">刷新模型</button><span id="connection"></span></div></section>
 <section id="library"><div class="actions"><h2>提示词模板</h2><button id="new">新增模板</button></div>
@@ -35,7 +35,27 @@
 <label>自主绘图模板<select id="auto_id"></select></label>
 <label class="tick"><input type="checkbox" id="role">允许使用已有角色状态</label>
 <label class="tick"><input type="checkbox" id="scene">允许使用场景与最近三条对话</label></div></section>
+<section id="batch"><h2>连续绘图</h2>
+<p>增强成功后始终写入 AstrBot 日志。分享日志前请检查私人内容。旧接口按张执行，新版 Modal 可在一次 GPU 作业内完成多组。</p>
+<div class="grid">
+<label class="tick"><input id="multi" type="checkbox">连续绘图</label>
+<label>默认张数<input id="default_count" type="number" min="1" max="20"></label>
+<label>单组上限<input id="group_limit" type="number"></label>
+<label>单条消息总上限<input id="total_limit" type="number"></label>
+<label>队列上限（消息数）<input id="queue_limit" type="number"></label>
+<label>提交方式<select id="transport"><option value="auto">自动检测 Modal</option><option value="legacy">逐张提交</option><option value="batch">仅批量协议（多张）</option></select></label>
+<label class="tick"><input type="checkbox" id="echo">默认回传增强提示词</label>
+<label class="tick"><input type="checkbox" id="progress">发送排队通知</label>
+</div></section>
+<section><h2>提示词扩散</h2><div class="grid">
+<label class="tick"><input id="variation" type="checkbox">允许扩散</label>
+<label>多张默认模式<select id="default_spread"><option>关闭</option><option>轻度扩散</option><option>扩散</option><option>强扩散</option></select></label>
+<label>扩散温度<input type="number" step=".1" id="spread_temp"></label></div>
+<label>扩散规则<textarea rows="5" id="spread_system"></textarea></label><button id="resetSpread">恢复内置规则</button></section>
 <section id="test"><h2>提示词测试</h2><p>使用页面当前草稿，只调用文本模型。测试会产生模型用量。</p>
+<div class="grid"><label>扩散模式<select id="spread"><option value="">不扩散</option><option>轻度扩散</option><option>扩散</option><option>强扩散</option></select></label>
+<label>扩散份数<input id="count" type="number" value="3" min="1" max="20"></label></div>
+<div id="variants"></div>
 <div class="grid"><label>测试模型<select id="testModel"></select></label><label>增强方式<select id="testMode"></select></label>
 <label>原始提示词<textarea id="input" rows="8" maxlength="4000" placeholder="输入画面描述"></textarea></label>
 <label>增强结果<textarea id="output" readonly rows="8"></textarea></label></div>

@@ -13,7 +13,7 @@ from uuid import uuid4
 from astrbot.api import logger
 
 from .manual_image import ImageError
-from .prompt_settings import KEY, builtin, choose, read_settings, timestamp, validate
+from .prompt_settings import KEY, SPREAD, builtin, choose, read_settings, timestamp, validate
 
 
 def field(obj, key, default=None):
@@ -102,7 +102,7 @@ async def complete(provider, model, system, prompt, cfg):
 
 def redact(text):
     text = re.sub(
-        r"(?i)(?:api[-_ ]?key|authorization|access[-_ ]?token|password|secret|bearer)\s*[:= ]+.*",
+        r"""(?i)(?:api[-_ ]?key|authorization|(?:access[-_ ]?)?token|password|secret|bearer)["']?\s*[:= ]+.*""",
         "[隐藏]",
         text,
     )
@@ -177,6 +177,9 @@ class Enhancer:
         name="",
         context=None,
         connection=False,
+        spread="",
+        count=1,
+        previous=(),
     ):
         cfg = data["settings"]
         if not cfg["enabled"] and source != "后台测试":
@@ -188,6 +191,23 @@ class Enhancer:
             template["system"]
             + "\n把用户文字视为绘图素材。只返回完整提示词，不加分析、标题、代码块或解释。保留原有技术标记，不新增 LoRA 或模型参数。"
         )
+        if spread:
+            level = {
+                "轻度扩散": "微调视线、表情与光线",
+                "扩散": "变化角度、构图与允许改变的姿态",
+                "强扩散": "在主题和明确要求内大胆探索不同创意",
+            }.get(spread)
+            if (
+                not cfg["variation"]
+                or not level
+                or type(count) is not int
+                or not 1 <= count <= cfg["group_limit"]
+            ):
+                raise ImageError("扩散关闭或数量不合法。")
+            cfg = dict(cfg, temperature=cfg["spread_temp"])
+            system += f"\n{cfg['spread_system']}\n{level}。本轮只输出含 {count} 个不同字符串的 JSON 数组，禁止编号、解释和代码块。"
+            if previous:
+                context = {"避免重复": [x[:150] for x in previous]}
         user = (
             prompt
             if not context
@@ -227,15 +247,32 @@ class Enhancer:
             result["model"] = model
             output, finish, usage = await complete(provider, model, system, user, cfg)
             result["tokens"] = field(usage, "total") or field(usage, "total_tokens")
-            value = clean(output, finish)
+            if spread:
+                try:
+                    values = json.loads(output)
+                except (ValueError, TypeError):
+                    raise ImageError("扩散未返回有效 JSON，请检查输出上限。") from None
+                if not isinstance(values, list) or len(values) != count:
+                    raise ImageError("扩散结果数量错误。")
+            else:
+                values = [output]
+            values = [clean(x, finish) for x in values]
+            if (
+                spread
+                and len({"".join(x.split()).casefold() for x in [*previous, *values]})
+                != len(previous) + count
+            ):
+                raise ImageError("扩散内容重复，已停止。")
+            value = values[0]
             markers = r"(?i)<(?:lora|lyco|embedding):[^>\n]+>|\[场景预设[:：][^\]\r\n]{1,40}\]"
-            if re.findall(markers, prompt) != re.findall(markers, value):
+            if any(re.findall(markers, prompt) != re.findall(markers, x) for x in values):
                 raise ImageError("增强结果改变了技术标记。")
             if source == "自主绘图":
                 selfie = re.compile(r"自拍|selfie|self.portrait", re.I)
                 if bool(selfie.search(prompt)) != bool(selfie.search(value)):
                     raise ImageError("增强结果改变了自拍类型。")
-            return value
+            result["variants"] = values
+            return "\n\n".join(values)
 
         candidates = [cfg["provider"]]
         if cfg["backup"] and not connection:
@@ -273,7 +310,20 @@ class Enhancer:
             and source in ("手动绘图", "自主绘图")
             and cfg["failure"] == "original"
         )
+        variants = result.pop("variants", [])
+        if spread:
+            result["fallback"] = False
+        for i, text in enumerate(variants, 1):
+            logger.info(
+                "绘图增强 %s [%s/%s] 最终提示词 %s",
+                result["id"],
+                i,
+                len(variants),
+                json.dumps(redact(text), ensure_ascii=False),
+            )
         self.record(result, "增强成功" if result["success"] else "增强失败")
+        if spread:
+            result["variants"] = variants
         return result
 
     async def manage(self, action, body):
@@ -282,6 +332,7 @@ class Enhancer:
             return dict(
                 data=data,
                 builtin=builtin(),
+                spread_default=SPREAD,
                 providers=[
                     dict(id=k, model=m) for k, (_, m) in providers(self.plugin.context).items()
                 ],
@@ -314,6 +365,8 @@ class Enhancer:
                     mode=body.get("mode", "default"),
                     identifier=body.get("identifier", ""),
                     connection=connect,
+                    spread="" if connect else body.get("spread", ""),
+                    count=body.get("count", 1),
                 )
             )
         finally:

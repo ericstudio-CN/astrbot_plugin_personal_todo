@@ -17,7 +17,7 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, StarTools, register
 
-from . import auto_prompt, learning, prompt_settings
+from . import auto_prompt, drawing, learning, prompt_settings
 from .compat import has_dsml, infer_read_action, is_format_discussion, is_own_dsml_call
 from .conversation import CONTEXT_MARKER, TOOL_NAME, build_chat_context, recent_dialogue
 from .domain import (
@@ -76,7 +76,7 @@ def _integer(value, minimum: int, maximum: int, name: str) -> int:
     return result
 
 
-VERSION = "0.6.1"
+VERSION = "0.7.0"
 
 
 def _agent_hook(name, priority):
@@ -98,6 +98,8 @@ class PersonalTodoPlugin(Star):
         self._closing = False
         self._persona_prompts: dict[str, str] = {}
         self.enhancer = Enhancer(self)
+        self.draw_queue = drawing.Queue(self)
+        self._single_busy=False
         if hasattr(context, "register_web_api"):
             context.register_web_api(
                 "/astrbot_plugin_personal_todo/enhancement",
@@ -145,6 +147,7 @@ class PersonalTodoPlugin(Star):
 
     async def terminate(self):
         self._closing = True
+        await self.draw_queue.close()
         await self.enhancer.close()
         if self.worker:
             self.worker.cancel()
@@ -228,6 +231,8 @@ class PersonalTodoPlugin(Star):
         raw = "".join(part.text for part in event.get_messages() if isinstance(part, Comp.Plain))
         raw = raw or event.get_message_str()
         action = prompt_settings.command(raw)
+        if raw.strip() and raw.split()[0] in drawing.CONTROLS:
+            action = ("control", "", "")
         prompt = match_command(raw, config)
         if prompt is None and not action:
             return
@@ -245,6 +250,35 @@ class PersonalTodoPlugin(Star):
             if config.get("allow_owner", True) is not True:
                 raise ImageError("主人手动生图权限已关闭。")
             kind, name, prompt = action or ("raw", "", prompt)
+            if kind == "control":
+                event.set_result(event.plain_result(self.draw_queue.control(raw, event)))
+                event.stop_event()
+                return
+            if kind in ("raw", "draw", "text") and config.get("enabled") is True and prompt.strip():
+                try:
+                    settings = self.enhancer.read()
+                except Exception:
+                    if kind != "raw":
+                        raise
+                    settings = dict(settings=prompt_settings.DEFAULTS)
+                groups = drawing.parse(raw, config, settings)
+                if groups and (
+                    len(groups) > 1
+                    or groups[0].count > 1
+                    or groups[0].spread
+                    or groups[0].echo
+                    and kind == "draw"
+                    or self.draw_queue.jobs
+                    or self._single_busy
+                    or groups[0].prompt != prompt
+                ):
+                    notice = await self.draw_queue.submit(
+                        event, groups, settings, config, self._source_key(event, raw)
+                    )
+                    if notice:
+                        event.set_result(event.plain_result(notice))
+                    event.stop_event()
+                    return
             if kind in ("text", "draw") and not prompt.strip():
                 raise ImageError(
                     "请输入绘图描述，例如 /增强画图 雨后街道 或 /补充提示词 @自由 雨后街道。"
@@ -295,15 +329,19 @@ class PersonalTodoPlugin(Star):
                     self.enhancer.record(report, "提交绘图", final)
                     return final
 
-                data = await self.manual_images.run(
-                    config,
-                    prompt,
-                    owner,
-                    self.store,
-                    self._source_key(event, raw),
-                    int(time.time()),
-                    optimize=optimize if kind == "draw" else None,
-                )
+                self._single_busy = True
+                try:
+                    data = await self.manual_images.run(
+                        config,
+                        prompt,
+                        owner,
+                        self.store,
+                        self._source_key(event, raw),
+                        int(time.time()),
+                        optimize=optimize if kind == "draw" else None,
+                    )
+                finally:
+                    self._single_busy = False
                 stage = "图片发送"
                 image = await asyncio.to_thread(Comp.Image.fromBytes, data)
                 chain = [image]

@@ -150,10 +150,18 @@ async function run(action){
       const connect=action==="connect";
       const type=connect?"default":$("testMode").value;
       const summary=$(connect?"connection":"stats");
-      if(!connect) $("output").value="";
+      if(!connect) { $("output").value=""; $("variants").replaceChildren(); }
       summary.textContent="正在增强…";
       const {result:r}=await api(action,{data,provider:connect?data.settings.provider:$("testModel").value||data.settings.provider,
+        spread:$("spread").value,count:$("count").valueAsNumber,
         mode:["default","free"].includes(type)?type:"template",identifier:type,prompt:$("input").value});
+      if(!connect) (r.variants||[]).forEach((v,i)=>{
+        const b=document.createElement("button");
+        b.textContent="复制第 "+(i+1)+" 份";
+        b.onclick=async()=>{try{await navigator.clipboard.writeText(v);status("已复制");}catch{
+          const box=$("output"),start=box.value.indexOf(v);box.focus();box.setSelectionRange(start,start+v.length);status("请手动复制选中内容");}};
+        $("variants").append(b);
+      });
       if(!connect) $("output").value=r.enhanced;
       summary.textContent=[r.error||"成功",r.provider,r.model,r.template,r.ms+" ms",(r.tokens??"未提供")+" Tokens",r.attempts.length&&r.success?"已用备用模型":""].filter(Boolean).join(" · ");
       status(r.error||"测试完成，草稿未自动保存",!r.success);
@@ -174,6 +182,7 @@ try{
   await bridge.ready();
   const state=await api("state");
   data=state.data;builtin=state.builtin;
+  $("resetSpread").onclick=()=>{$("spread_system").value=data.settings.spread_system=state.spread_default;dirty();};
   models(state.providers);render();history(state.history);
   $("main").hidden=false;$("save").disabled=false;status("设置已载入");
 }catch(e){status("无法加载设置："+e.message,true);}

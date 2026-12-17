@@ -15,7 +15,20 @@ GENERAL = """你是一名专业的 AI 图像生成提示词优化助手。将原
 避免重复、矛盾、无关细节和堆砌画质词。尊重原有风格，按需要决定长度，不做无意义扩写。
 仅输出最终优化后的完整绘图提示词，不输出解释、分析、标题、代码块或额外说明。"""
 FREE = "优化绘图提示词，保留用户明确指定的内容。仅输出最终提示词。"
+SPREAD = "保留原意、氛围、角色身份、明确的动作服饰场景和所有技术标记。只变化未指定的视觉细节，每份独立完整，不得仅换同义词。"
 DEFAULTS = dict(
+    multi=True,
+    group_limit=10,
+    total_limit=20,
+    queue_limit=10,
+    default_count=1,
+    echo=False,
+    transport="auto",
+    progress=True,
+    variation=True,
+    default_spread="关闭",
+    spread_temp=0.8,
+    spread_system=SPREAD,
     enabled=False,
     provider="",
     backup="",
@@ -69,11 +82,26 @@ def validate(data, previous):
     if not isinstance(cfg, dict) or set(cfg) != set(DEFAULTS):
         raise ImageError("配置字段不完整，请刷新页面。")
     for key, value in DEFAULTS.items():
-        if key == "temperature":
+        if key in ("temperature", "spread_temp"):
             if type(cfg[key]) not in (int, float) or not 0 <= cfg[key] <= 2:
                 raise ImageError("Temperature 应在 0～2 之间。")
-        elif type(cfg[key]) is not type(value) or isinstance(value, str) and len(cfg[key]) > 256:
+        elif (
+            type(cfg[key]) is not type(value)
+            or isinstance(value, str)
+            and len(cfg[key]) > (6000 if key == "spread_system" else 256)
+        ):
             raise ImageError("设置类型或长度无效。")
+    if (
+        not 1 <= cfg["default_count"] <= cfg["group_limit"] <= cfg["total_limit"] <= 20
+        or not 1 <= cfg["queue_limit"] <= 50
+    ):
+        raise ImageError("默认张数 ≤ 单组上限 ≤ 总上限 ≤ 20，队列上限 1～50。")
+    if (
+        cfg["transport"] not in ("auto", "legacy", "batch")
+        or cfg["default_spread"] not in ("关闭", "轻度扩散", "扩散", "强扩散")
+        or not cfg["spread_system"].strip()
+    ):
+        raise ImageError("批量模式或扩散规则无效。")
     if not 1 <= cfg["tokens"] <= 32768 or not 1 <= cfg["timeout"] <= 180:
         raise ImageError("输出上限为 1～32768 Tokens，超时为 1～180 秒。")
     if (
@@ -194,6 +222,14 @@ def instructions(data, image, listing=False):
             "/补充提示词 @自由 内容　自由优化",
             "/提示词模板　查看可用模板",
             "/画图 帮助　查看说明",
+            f"连续绘图{'开启' if cfg['multi'] else '关闭'} · 每组最多{cfg['group_limit']}张，合计{cfg['total_limit']}张，按张扣额度",
+            "/画图 3 雨景　同词多图，/自拍 也可用",
+            "/增强画图 5 @通用 扩散 雨景 提示词返回 增强画图 2 星空",
+            "可换行分组。返回提示词 / 提示词返回 只回本组，加「全部」回所有组。控制词需用空白分隔，正文可加双引号。",
+            "/补充提示词 3 扩散 雨景　仅返回文本。轻度扩散 / 扩散 / 强扩散 / 不扩散"
+            if cfg["variation"]
+            else "扩散已关闭",
+            "/绘图进度 /绘图队列 /取消绘图 [任务编号] /清空绘图队列 /恢复绘图（新版 Modal 取图）",
             f"示例：/增强画图 @{current['name']} 黑色高马尾，躺在床上自拍",
         ]
     if not image.get("enabled"):
