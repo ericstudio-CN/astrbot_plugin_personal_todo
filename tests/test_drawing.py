@@ -11,6 +11,71 @@ drawing = adapter.drawing
 
 
 class DrawingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_speed_command_parallel_and_receipt(self):
+        await self.configure(input_rate=1.0, output_rate=2.0, receipt=True, transport="batch")
+        self.assertIn("极速", (await self.submit("/绘图模式 极速")).result)
+        self.assertEqual(self.plugin.enhancer.read()["settings"]["speed"], "极速")
+        gate = asyncio.Event()
+        pending = []
+
+        async def complete(**kw):
+            i = len(pending)
+            pending.append(kw)
+            if i == 2:
+                gate.set()
+            await asyncio.wait_for(gate.wait(), 1)
+            return base.NS(
+                completion_text=json.dumps([f"画面{i}"]),
+                usage=dict(prompt_tokens=100, completion_tokens=50),
+            )
+
+        self.model.text_chat.side_effect = complete
+        img = {"data": [{"b64_json": fx.ENCODED}], "gpu_seconds": 35.74}
+        replies = [{"batch_protocol": "qwen-fifo-1"}, {"job": "f" * 32}, img, {}, img, {}, img, {}]
+        with patch.object(drawing, "api", AsyncMock(side_effect=replies)) as api:
+            result = await self.finish(await self.submit("/增强画图 3 扩散 窗边", "draw1"))
+            self.assertEqual(
+                api.await_args_list[1].args[-1]["prompts"], ["画面0", "画面1", "画面2"]
+            )
+        self.assertIn("$0.000600", result[-1])
+        self.assertIn("$0.020364", result[-1])
+        self.assertIn("关闭", (await self.submit("/绘图费用 关闭")).result)
+        self.assertIn("经济", (await self.submit("/经济模式")).result)
+
+    async def test_missing_prices_not_billed_as_zero(self):
+        await self.configure(receipt=True)
+        e = await self.submit("/增强画图 一张")
+        receipt = e.send.await_args.args[0][-1].text
+        self.assertIn("数据不全", receipt)
+        self.assertNotIn("$0", receipt)
+
+    async def test_stream_metrics(self):
+        await self.configure(streaming=True, thinking="off", target_chars=120)
+
+        class Stream:
+            close = AsyncMock()
+
+            async def __aiter__(self):
+                for text in ["花", "朵"]:
+                    yield base.NS(
+                        choices=[base.NS(delta=base.NS(content=text), finish_reason=None)]
+                    )
+                yield base.NS(choices=[base.NS(delta=base.NS(content=""), finish_reason="stop")])
+                yield base.NS(
+                    choices=[],
+                    usage=base.NS(prompt_tokens=10, completion_tokens=2, total_tokens=12),
+                )
+
+        create = AsyncMock(return_value=Stream())
+        client = base.NS(chat=base.NS(completions=base.NS(create=create)))
+        client.with_options = lambda **kw: client
+        self.model.client = client
+        self.assertEqual((await self.submit("/补充提示词 花")).result, "花朵")
+        self.assertFalse(create.await_args.kwargs["extra_body"]["enable_thinking"])
+        self.assertIsNotNone(self.s.history[0]["first_ms"])
+        self.assertEqual(self.s.history[0]["tokens"], 12)
+        Stream.close.assert_awaited_once()
+
     setUp = base.EnhancementTests.setUp
     asyncTearDown = base.EnhancementTests.asyncTearDown
     configure = base.EnhancementTests.configure

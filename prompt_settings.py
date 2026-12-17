@@ -17,6 +17,14 @@ GENERAL = """你是一名专业的 AI 图像生成提示词优化助手。将原
 FREE = "优化绘图提示词，保留用户明确指定的内容。仅输出最终提示词。"
 SPREAD = "保留原意、氛围、角色身份、明确的动作服饰场景和所有技术标记。只变化未指定的视觉细节，每份独立完整，不得仅换同义词。"
 DEFAULTS = dict(
+    speed="均衡",
+    streaming=False,
+    thinking="default",
+    target_chars=0,
+    receipt=True,
+    gpu_rate=0.000553,
+    input_rate=-1.0,
+    output_rate=-1.0,
     multi=True,
     group_limit=10,
     total_limit=20,
@@ -82,7 +90,12 @@ def validate(data, previous):
     if not isinstance(cfg, dict) or set(cfg) != set(DEFAULTS):
         raise ImageError("配置字段不完整，请刷新页面。")
     for key, value in DEFAULTS.items():
-        if key in ("temperature", "spread_temp"):
+        if key in ("gpu_rate", "input_rate", "output_rate"):
+            if type(cfg[key]) not in (int, float) or not (
+                cfg[key] == -1 or 0 <= cfg[key] <= 100000
+            ):
+                raise ImageError("费率必须为非负数或 -1（未知）。")
+        elif key in ("temperature", "spread_temp"):
             if type(cfg[key]) not in (int, float) or not 0 <= cfg[key] <= 2:
                 raise ImageError("Temperature 应在 0～2 之间。")
         elif (
@@ -91,6 +104,12 @@ def validate(data, previous):
             and len(cfg[key]) > (6000 if key == "spread_system" else 256)
         ):
             raise ImageError("设置类型或长度无效。")
+    if (
+        cfg["speed"] not in ("经济", "均衡", "极速")
+        or cfg["thinking"] not in ("default", "off", "on")
+        or not 0 <= cfg["target_chars"] <= 4000
+    ):
+        raise ImageError("请检查绘图模式、思考设置和目标长度。")
     if (
         not 1 <= cfg["default_count"] <= cfg["group_limit"] <= cfg["total_limit"] <= 20
         or not 1 <= cfg["queue_limit"] <= 50
@@ -210,6 +229,8 @@ def instructions(data, image, listing=False):
         aliases = image.get("commands", ["/画图", "/自拍"])
         lines = [
             "绘图帮助",
+            f"/绘图模式 经济 / 均衡 / 极速（当前{cfg['speed']}，分别允许 1/2/3 路增强）",
+            "/绘图费用 开启 或 关闭　按设置的单价估算 LLM 和 GPU 费用",
             "原图指令：" + "、".join(aliases),
             f"{aliases[0]} 内容　原样绘图，例如 {aliases[0]} 雨后街道"
             if aliases

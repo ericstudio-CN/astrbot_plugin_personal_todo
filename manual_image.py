@@ -163,10 +163,16 @@ async def download(url):
             return await read_limited(response, MAX_BYTES)
 
 
-async def generate(url, headers, body):
+async def generate(url, headers, body, *, meter=None):
     async with httpx.AsyncClient(trust_env=False, timeout=None, follow_redirects=False) as client:
         async with client.stream("POST", url, headers=headers, json=body) as response:
             raw = await read_limited(response, MAX_BYTES * 4 // 3 + 65536)
+    if meter is not None:
+        from .billing import worker
+
+        timing = (await asyncio.to_thread(json.loads, raw)).get("timing")
+        if isinstance(timing, dict):
+            worker(meter, timing.get("gpu_seconds"))
     result = await asyncio.to_thread(parse_result, raw)
     data = await download(result) if isinstance(result, httpx.URL) else result
     if not data or len(data) > MAX_BYTES:
@@ -179,7 +185,9 @@ class ManualImages:
     def __init__(self):
         self.lock = asyncio.Lock()
 
-    async def run(self, config, prompt, owner, store, message_key, now, *, optimize=None):
+    async def run(
+        self, config, prompt, owner, store, message_key, now, *, optimize=None, meter=None
+    ):
         if config.get("allow_owner", True) is not True:
             raise ImageError("主人手动生图权限已关闭。")
         if self.lock.locked():
@@ -206,7 +214,7 @@ class ManualImages:
                     day, keys = submitted, []
             store.set_meta(quota_key, {"day": day, "keys": [*keys, message_key]})
             try:
-                return await asyncio.wait_for(generate(*request), timeout=timeout)
+                return await asyncio.wait_for(generate(*request, meter=meter), timeout=timeout)
             except (asyncio.TimeoutError, httpx.TimeoutException):
                 raise ImageError("生图请求超时，服务可能已计费，未自动重试。") from None
             except ImageError:

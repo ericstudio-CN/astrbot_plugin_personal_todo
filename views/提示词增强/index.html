@@ -35,7 +35,19 @@
 <label>自主绘图模板<select id="auto_id"></select></label>
 <label class="tick"><input type="checkbox" id="role">允许使用已有角色状态</label>
 <label class="tick"><input type="checkbox" id="scene">允许使用场景与最近三条对话</label></div></section>
-<section id="batch"><h2>连续绘图</h2>
+<section id="batch"><h2>性能与费用</h2>
+<p>模式控制同时增强的组数，图片仍按输入顺序生成。流式和思考参数仅适用于支持相应字段的 OpenAI 兼容模型。</p>
+<div class="grid">
+<label>绘图模式<select id="speed"><option>经济</option><option>均衡</option><option>极速</option></select></label>
+<label class="tick"><input type="checkbox" id="streaming">流式响应及用量统计</label>
+<label>思考参数 enable_thinking<select id="thinking"><option value="default">跟随模型</option><option value="off">关闭</option><option value="on">开启</option></select></label>
+<label>每份目标字数（0 自动）<input id="target_chars" type="number" min="0" max="4000"></label>
+<label class="tick"><input type="checkbox" id="receipt">手动绘图结束发送费用估算</label>
+<label>LLM 输入 USD / 百万 tokens<input id="input_rate" type="number" step="any"></label>
+<label>LLM 输出 USD / 百万 tokens<input id="output_rate" type="number" step="any"></label>
+<label>GPU USD / 秒<input id="gpu_rate" type="number" step="any"></label>
+</div><p>-1 表示未知，0 表示免费。GPU 默认按 L40S 估算，需后端返回 gpu_seconds。费用不含 CPU、内存、空闲等开销。</p></section>
+<section><h2>连续绘图</h2>
 <p>增强成功后始终写入 AstrBot 日志。分享日志前请检查私人内容。旧接口按张执行，新版 Modal 可在一次 GPU 作业内完成多组。</p>
 <div class="grid">
 <label class="tick"><input id="multi" type="checkbox">连续绘图</label>

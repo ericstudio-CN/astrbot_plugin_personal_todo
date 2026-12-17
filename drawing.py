@@ -15,6 +15,7 @@ import astrbot.api.message_components as Comp
 import httpx
 from astrbot.api import logger
 
+from . import billing
 from .domain import LOCAL_TZ
 from .manual_image import (
     DEFAULT_COMMANDS,
@@ -27,7 +28,19 @@ from .manual_image import (
 )
 from .prompt_settings import choose
 
-CONTROLS = ("/绘图队列", "/绘图进度", "/取消绘图", "/清空绘图队列", "/恢复绘图")
+CONTROLS = (
+    "/绘图队列",
+    "/绘图进度",
+    "/取消绘图",
+    "/清空绘图队列",
+    "/恢复绘图",
+    "/绘图模式",
+    "/绘图费用",
+    "/经济模式",
+    "/均衡模式",
+    "/极速模式",
+)
+LANES = {"经济": 1, "均衡": 2, "极速": 3}
 FLAGS = (
     "提示词返回",
     "返回提示词",
@@ -113,7 +126,7 @@ def parse(raw, image, data):
     return groups
 
 
-async def expand(service, data, origin, g):
+async def expand(service, data, origin, g, meter):
     if g.kind == "raw":
         return [g.prompt] * g.count
     out = []
@@ -131,7 +144,9 @@ async def expand(service, data, origin, g):
             spread=g.spread,
             count=amount,
             previous=out,
+            context=getattr(g, "hint", None),
         )
+        billing.usage(meter, result)
         if result["fallback"]:
             g.fallback = True
             return [g.prompt] * g.count
@@ -255,6 +270,7 @@ class Queue:
         if j is None:
             return self.p.store.get_meta(key)
         state = dict(
+            meter=getattr(j, "meter", None),
             job=j.job,
             done=j.done,
             total=j.total,
@@ -262,6 +278,32 @@ class Queue:
             origin=j.event.unified_msg_origin,
         )
         self.p.store.set_meta(key, state if j.done < j.total and not j.cancel else None)
+
+    async def command(self, raw, event):
+        cmd, *args = raw.split()
+        if cmd not in ("/绘图模式", "/绘图费用", "/经济模式", "/均衡模式", "/极速模式"):
+            return self.control(raw, event)
+        data = self.p.enhancer.read()
+        cfg = data["settings"]
+        if cmd == "/绘图费用":
+            if args and args not in (["开启"], ["关闭"]):
+                raise ImageError("用法：/绘图费用 开启 或 关闭")
+            if args:
+                cfg["receipt"] = args == ["开启"]
+            reply = "绘图费用回执已" + ("开启" if cfg["receipt"] else "关闭")
+        else:
+            if cmd != "/绘图模式":
+                args = [cmd[1:-2]]
+            if args:
+                speed = "".join(args).removesuffix("模式")
+                if speed not in LANES:
+                    raise ImageError("可用模式：经济、均衡、极速。")
+                cfg["speed"] = speed
+            speed = cfg["speed"]
+            reply = f"当前{speed}模式，同时增强最多 {LANES[speed]} 组。GPU 在增强完成后启动。"
+        if args:
+            await self.p.enhancer.manage("save", dict(data=data))
+        return reply
 
     def control(self, raw, event):
         cmd, *args = raw.split()
@@ -352,6 +394,7 @@ class Queue:
             owner=owner,
             event=event,
             groups=groups,
+            meter=billing.meter(cfg),
             data=data,
             image=dict(image),
             limit=limit,
@@ -393,6 +436,69 @@ class Queue:
             msg = j.event.plain_result(msg)
         await asyncio.wait_for(j.event.send(msg), 30)
 
+    async def prepare(self, j):
+        lanes = LANES[j.meter["mode"]]
+        prompts = []
+        sem = asyncio.Semaphore(lanes)
+
+        async def one(g):
+            async with sem:
+                self.check(j)
+                return await expand(self.p.enhancer, j.data, j.event.unified_msg_origin, g, j.meter)
+
+        groups = j.groups
+        split = lanes == 3 and len(groups) == 1 and groups[0].spread and groups[0].count > 1
+        if split:
+            original = groups[0]
+            size = min(3, original.count)
+            groups = [
+                SimpleNamespace(
+                    **{
+                        **vars(original),
+                        "count": original.count // size + int(k < original.count % size),
+                        "hint": {"扩散侧重（只调整未限定细节）": hint},
+                    }
+                )
+                for k, hint in enumerate(("光影和环境", "构图和视角", "主体细节与动态")[:size])
+            ]
+        tasks = [asyncio.create_task(one(g)) for g in groups]
+        seen = set()
+        offset = 0
+        try:
+            for index, (g, t) in enumerate(zip(groups, tasks), 1):
+                values = await t
+                self.check(j)
+                if split:
+                    for value in values:
+                        normalized = "".join(value.split()).casefold()
+                        if normalized in seen:
+                            raise ImageError("并行扩散出现重复内容，未提交绘图。")
+                        seen.add(normalized)
+                if getattr(g, "fallback", False):
+                    await self.send(j, f"第 {index} 组增强失败，按原文绘图。")
+                elif g.kind == "text" or g.echo and g.kind == "draw":
+                    for i, value in enumerate(values if g.spread else values[:1], 1):
+                        await self.send(
+                            j, f"第 {1 if split else index} 组 · 提示词 {i + offset}\n{value}"
+                        )
+                if split:
+                    offset += len(values)
+                if g.kind != "text":
+                    prompts.extend(values)
+            return prompts
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def receipt(self, j):
+        try:
+            text = billing.summary(getattr(j, "meter", None), j.total)
+            if text:
+                await self.send(j, text)
+        except Exception:
+            logger.warning("绘图 #%s 费用回执发送失败，图片已发送", j.id)
+
     async def run(self, j):
         try:
             async with self.p.manual_images.lock:
@@ -405,23 +511,14 @@ class Queue:
                             ),
                             3900,
                         )
+                    await self.receipt(j)
                     return
                 self.check(j)
                 j.stage = "增强"
-                prompts = []
-                for index, g in enumerate(j.groups, 1):
-                    self.check(j)
-                    values = await expand(self.p.enhancer, j.data, j.event.unified_msg_origin, g)
-                    self.check(j)
-                    if getattr(g, "fallback", False):
-                        await self.send(j, f"第 {index} 组增强失败，按原文绘图。")
-                    elif g.kind == "text" or g.echo and g.kind == "draw":
-                        for i, value in enumerate(values if g.spread else values[:1], 1):
-                            await self.send(j, f"第 {index} 组 · 提示词 {i}\n{value}")
-                    if g.kind != "text":
-                        prompts.extend(values)
+                prompts = await self.prepare(j)
                 if prompts:
                     await self.images(j, prompts)
+                    await self.receipt(j)
         except Exception as exc:
             logger.warning("绘图 #%s %s失败 %s", j.id, j.stage, type(exc).__name__)
             reason = str(exc) if isinstance(exc, ImageError) else "请求异常，未自动重试。"
@@ -460,7 +557,7 @@ class Queue:
                 j.stage = "生图"
                 self.charge(j, 1)
                 png = await asyncio.wait_for(
-                    generate(url, headers, dict(body, prompt=prompt)), timeout
+                    generate(url, headers, dict(body, prompt=prompt), meter=j.meter), timeout
                 )
                 j.stage = "图片发送"
                 await self.send(j, png)
@@ -510,6 +607,8 @@ class Queue:
                 await self.send(j, png)
                 j.done += 1
                 j.stage = "保存进度"
+                if j.done == j.total and getattr(j, "meter", None):
+                    billing.worker(j.meter, state.get("gpu_seconds"), j.total)
                 self.checkpoint(j)
                 logger.info("绘图 #%s QQ 发送调用完成 %s/%s", j.id, j.done, j.total)
                 try:

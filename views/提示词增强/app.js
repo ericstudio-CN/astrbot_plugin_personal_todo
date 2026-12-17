@@ -163,7 +163,7 @@ async function run(action){
         $("variants").append(b);
       });
       if(!connect) $("output").value=r.enhanced;
-      summary.textContent=[r.error||"成功",r.provider,r.model,r.template,r.ms+" ms",(r.tokens??"未提供")+" Tokens",r.attempts.length&&r.success?"已用备用模型":""].filter(Boolean).join(" · ");
+      summary.textContent=[r.error||"成功",r.provider,r.model,r.template,r.ms+" ms",r.first_ms!=null?"首段 "+r.first_ms+" ms":"",r.tokens_per_second!=null?r.tokens_per_second+" tokens/s":"",(r.tokens??"未提供")+" Tokens",r.attempts.length&&r.success?"已用备用模型":""].filter(Boolean).join(" · ");
       status(r.error||"测试完成，草稿未自动保存",!r.success);
     }
   } catch(e){

@@ -17,7 +17,7 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, StarTools, register
 
-from . import auto_prompt, drawing, learning, prompt_settings
+from . import auto_prompt, billing, drawing, learning, prompt_settings
 from .compat import has_dsml, infer_read_action, is_format_discussion, is_own_dsml_call
 from .conversation import CONTEXT_MARKER, TOOL_NAME, build_chat_context, recent_dialogue
 from .domain import (
@@ -76,7 +76,7 @@ def _integer(value, minimum: int, maximum: int, name: str) -> int:
     return result
 
 
-VERSION = "0.7.1"
+VERSION = "0.8.0"
 
 
 def _agent_hook(name, priority):
@@ -251,7 +251,7 @@ class PersonalTodoPlugin(Star):
                 raise ImageError("主人手动生图权限已关闭。")
             kind, name, prompt = action or ("raw", "", prompt)
             if kind == "control":
-                event.set_result(event.plain_result(self.draw_queue.control(raw, event)))
+                event.set_result(event.plain_result(await self.draw_queue.command(raw, event)))
                 event.stop_event()
                 return
             if kind in ("raw", "draw", "text") and config.get("enabled") is True and prompt.strip():
@@ -308,6 +308,9 @@ class PersonalTodoPlugin(Star):
                     raise ImageError("手动生图已关闭。")
 
                 snapshot = dict(config)
+                costs = billing.meter(
+                    settings["settings"] if prompt.strip() else prompt_settings.DEFAULTS
+                )
 
                 async def optimize():
                     nonlocal report, stage
@@ -321,6 +324,7 @@ class PersonalTodoPlugin(Star):
                     )
                     if not report["success"] and not report["fallback"]:
                         raise ImageError(report["error"])
+                    billing.usage(costs, report)
                     live = self.config.get("image_generation", {})
                     if self._closing or not self._owned_chat(event) or live != snapshot:
                         raise ImageError("生图授权已改变。")
@@ -339,12 +343,16 @@ class PersonalTodoPlugin(Star):
                         self._source_key(event, raw),
                         int(time.time()),
                         optimize=optimize if kind == "draw" else None,
+                        meter=costs,
                     )
                 finally:
                     self._single_busy = False
                 stage = "图片发送"
                 image = await asyncio.to_thread(Comp.Image.fromBytes, data)
                 chain = [image]
+                receipt = billing.summary(costs, 1)
+                if receipt:
+                    chain.append(Comp.Plain("\n" + receipt))
                 if report and report["fallback"]:
                     chain.insert(0, Comp.Plain("增强失败，已按原始提示词绘图。"))
                 result = event.chain_result(chain)

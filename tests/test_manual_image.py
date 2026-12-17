@@ -30,6 +30,9 @@ class ManualImageTests(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         fixtures.PluginTests.setUp(self)
+        draft = self.plugin.enhancer.read()
+        draft["settings"]["receipt"] = False
+        self.plugin.store.set_meta(adapter.prompt_settings.KEY, draft)
         self.config["conversational_mode"] = True
         self.settings = self.config["image_generation"] = {
             "enabled": True,

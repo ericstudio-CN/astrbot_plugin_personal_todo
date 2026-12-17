@@ -60,7 +60,7 @@ def providers(context):
     return result
 
 
-async def complete(provider, model, system, prompt, cfg):
+async def complete(provider, model, system, prompt, cfg, metrics):
     # AstrBot's OpenAI adapter discards arbitrary text_chat kwargs in 4.29.
     # Reuse its configured async SDK client without mutating shared parameters.
     client = getattr(provider, "client", None)
@@ -74,12 +74,44 @@ async def complete(provider, model, system, prompt, cfg):
             "max_completion_tokens" if re.match(r"^(?:o[134]|gpt-5)", model, re.I) else "max_tokens"
         )
         opts[key] = cfg["tokens"]
+        if cfg["thinking"] != "default":
+            opts["extra_body"] = {"enable_thinking": cfg["thinking"] == "on"}
+        if cfg["streaming"]:
+            opts["stream_options"] = {"include_usage": True}
+        start = time.monotonic()
         response = await client.with_options(max_retries=0).chat.completions.create(
             model=model,
             messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-            stream=False,
+            stream=cfg["streaming"],
             **opts,
         )
+        if cfg["streaming"] and hasattr(response, "__aiter__"):
+            pieces = []
+            finish = usage = None
+            size = 0
+            try:
+                async for chunk in response:
+                    usage = field(chunk, "usage") or usage
+                    if not chunk.choices:
+                        continue
+                    choice = chunk.choices[0]
+                    finish = field(choice, "finish_reason") or finish
+                    delta = field(choice, "delta")
+                    if field(delta, "tool_calls"):
+                        raise ImageError("增强模型尝试调用工具。")
+                    text = field(delta, "content")
+                    if text:
+                        if not pieces:
+                            metrics["first_ms"] = round((time.monotonic() - start) * 1000)
+                        size += len(text)
+                        if size > 100000:
+                            raise ImageError("模型输出过长。")
+                        pieces.append(text)
+            finally:
+                await response.close()
+            if not finish:
+                raise ImageError("模型流提前中断，未得到完整提示词。")
+            return "".join(pieces), finish, usage
         choice = response.choices[0]
         return choice.message.content, choice.finish_reason, response.usage
     try:
@@ -113,7 +145,7 @@ class Enhancer:
     def __init__(self, plugin):
         self.plugin = plugin
         self.history = deque(maxlen=40)
-        self.slots = asyncio.Semaphore(2)
+        self.slots = asyncio.Semaphore(3)
         self.active = set()
         self.recent = deque(maxlen=128)
         self.testing = False
@@ -207,7 +239,7 @@ class Enhancer:
             cfg = dict(cfg, temperature=cfg["spread_temp"])
             system += f"\n{cfg['spread_system']}\n{level}。本轮只输出含 {count} 个不同字符串的 JSON 数组，禁止编号、解释和代码块。"
             if previous:
-                context = {"避免重复": [x[:150] for x in previous]}
+                context = {**(context or {}), "避免重复": [x[:150] for x in previous]}
         user = (
             prompt
             if not context
@@ -232,6 +264,8 @@ class Enhancer:
             logging=cfg["logging"],
             details=cfg["details"],
         )
+        if cfg["target_chars"]:
+            system += f"\n每份提示词目标约 {cfg['target_chars']} 字，优先保留明确要求。"
         started = time.monotonic()
 
         async def attempt(pid):
@@ -245,7 +279,11 @@ class Enhancer:
                 raise ImageError("模型未配置或当前不可用。")
             provider, model = pair
             result["model"] = model
-            output, finish, usage = await complete(provider, model, system, user, cfg)
+            output, finish, usage = await complete(provider, model, system, user, cfg, result)
+            result["input_tokens"] = field(usage, "prompt_tokens", field(usage, "input_tokens"))
+            result["output_tokens"] = field(
+                usage, "completion_tokens", field(usage, "output_tokens")
+            )
             result["tokens"] = field(usage, "total") or field(usage, "total_tokens")
             if spread:
                 try:
@@ -277,13 +315,20 @@ class Enhancer:
         candidates = [cfg["provider"]]
         if cfg["backup"] and not connection:
             candidates.append(cfg["backup"])
-        if self.slots.locked():
+        if self.slots.locked() or (cfg["speed"] != "极速" and len(self.active) >= 2):
             raise ImageError("增强任务繁忙，请稍后再试。")
         async with self.slots:
             for pid in candidates:
                 if pid and pid == result["provider"]:
                     continue
-                result.update(provider=pid, model="", tokens=None)
+                result.update(
+                    provider=pid,
+                    model="",
+                    tokens=None,
+                    first_ms=None,
+                    input_tokens=None,
+                    output_tokens=None,
+                )
                 task = asyncio.create_task(attempt(pid))
                 self.active.add(task)
                 try:
@@ -305,6 +350,8 @@ class Enhancer:
                 result["error"] = error
                 result["attempts"].append({"provider": result["provider"], "error": error})
         result["ms"] = round((time.monotonic() - started) * 1000)
+        if result.get("output_tokens") and result["ms"]:
+            result["tokens_per_second"] = round(result["output_tokens"] * 1000 / result["ms"], 1)
         result["fallback"] = (
             not result["success"]
             and source in ("手动绘图", "自主绘图")
