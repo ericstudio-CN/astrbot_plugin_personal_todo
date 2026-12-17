@@ -266,7 +266,31 @@ class EnhancementTests(unittest.IsolatedAsyncioTestCase):
                 result = await self.s.web()
             self.assertFalse(result["ok"])
             self.assertNotIn("private", result["error"])
-            self.assertTrue((await self.s.web())["ok"])
+            self.assertTrue((await self.s.web())["data"]["ok"])
+
+    async def test_dashboard_unwraps_one_data_layer(self):
+        async def post(action, **kwargs):
+            req = NS(json=AsyncMock(return_value=dict(action=action, **kwargs)))
+            module = NS(request=req, json_response=lambda r: r)
+            with patch.dict(sys.modules, {"astrbot.api.web": module}):
+                body = await self.s.web()
+            # AstrBot 4.29.4 PluginViewPage.vue forwards response.data?.data ?? response.data
+            reply = body.get("data", body)
+            self.assertTrue(reply["ok"])
+            return reply
+
+        state = await post("state")
+        self.assertEqual(state["providers"][0]["id"], "p")
+        self.assertEqual(state["builtin"]["id"], "general")
+        self.assertEqual(state["history"], [])
+        draft = state["data"]
+        draft["settings"].update(enabled=True, provider="p")
+        saved = (await post("save", data=draft))["data"]
+        self.assertEqual((await post("state"))["data"], saved)
+        for action in ("connect", "test"):
+            reply = await post(action, data=saved, prompt="测试")
+            self.assertTrue(reply["result"]["success"])
+        self.assertFalse(self.calls)
 
     async def test_no_charge_on_duplicate_and_send_failure(self):
         await self.configure(details=True)

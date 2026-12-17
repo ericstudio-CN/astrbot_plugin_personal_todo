@@ -325,7 +325,9 @@ class Enhancer:
         try:
             body = await request.json(default={})
             payload = await self.manage(body["action"], body)
-            return json_response({"ok": True, **payload})
+            # PluginViewPage unwraps response.data.data before passing it to
+            # apiPost. Keep settings and their sibling fields together.
+            return json_response({"status": "ok", "data": {"ok": True, **payload}})
         except ImageError as exc:
             return json_response({"ok": False, "error": str(exc)})
         except Exception as exc:

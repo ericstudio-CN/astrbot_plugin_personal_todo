@@ -76,7 +76,7 @@ def _integer(value, minimum: int, maximum: int, name: str) -> int:
     return result
 
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 
 
 def _agent_hook(name, priority):
