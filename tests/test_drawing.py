@@ -80,6 +80,7 @@ class DrawingTests(unittest.IsolatedAsyncioTestCase):
         self.model.text_chat.assert_not_called()
 
     async def test_batch_protocol(self):
+        self.response = {"data": [{"b64_json": fx.ENCODED}]}
         await self.configure(transport="batch")
         replies = [
             {"batch_protocol": "qwen-fifo-1"},
@@ -96,6 +97,69 @@ class DrawingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(api.await_count, 6)
         self.assertFalse(self.calls)
 
+    async def test_running_then_read_timeout_only_retries_index(self):
+        await self.configure(transport="batch")
+        image = {"data": [{"b64_json": fx.ENCODED}]}
+        replies = [
+            {"batch_protocol": "qwen-fifo-1"},
+            {"job": "b" * 32},
+            {"state": "running", "done": 0, "total": 3},
+            drawing.httpx.ReadTimeout("slow"),
+            image,
+            {"ok": True},
+            image,
+            {"ok": True},
+            image,
+            {"ok": True},
+        ]
+        with (
+            patch.object(drawing, "api", AsyncMock(side_effect=replies)) as api,
+            patch.object(asyncio, "sleep", AsyncMock()),
+        ):
+            result = await self.finish(await self.submit("/画图 3 原文"))
+        self.assertEqual(result, [[fx.PNG]] * 3)
+        actions = [
+            (c.args[3] if len(c.args) > 3 else "GET", c.args[1].path.split("/")[-1])
+            for c in api.await_args_list
+        ]
+        self.assertEqual(
+            actions,
+            [
+                ("GET", "health"),
+                ("POST", "batches"),
+                ("GET", "0"),
+                ("GET", "0"),
+                ("GET", "0"),
+                ("POST", "0"),
+                ("GET", "1"),
+                ("POST", "1"),
+                ("GET", "2"),
+                ("POST", "2"),
+            ],
+        )
+        self.assertIsNone(self.plugin.draw_queue.checkpoint())
+
+    async def test_invalid_200_or_send_failure_keeps_image(self):
+        await self.configure(transport="batch")
+        replies = [
+            {"batch_protocol": "qwen-fifo-1"},
+            {"job": "c" * 32},
+            {"data": [{"b64_json": fx.ENCODED[:-8]}]},
+        ]
+        with patch.object(drawing, "api", AsyncMock(side_effect=replies)) as api:
+            result = await self.finish(await self.submit("/画图 3 原文"))
+            self.assertEqual(api.await_count, 3)
+            self.assertIn("/恢复绘图", result[0])
+        self.assertEqual(self.plugin.draw_queue.checkpoint()["done"], 0)
+        with patch.object(
+            drawing, "api", AsyncMock(return_value={"data": [{"b64_json": fx.ENCODED}]})
+        ) as api:
+            event = await self.submit("/恢复绘图")
+            event.send.side_effect = [RuntimeError("QQ offline"), None]
+            await self.finish(event)
+            self.assertEqual(api.await_count, 1)
+            self.assertEqual(self.plugin.draw_queue.checkpoint()["done"], 0)
+
     async def test_text_spread(self):
         await self.configure()
         self.model.text_chat.return_value = base.NS(completion_text='["A","B"]')
@@ -104,6 +168,7 @@ class DrawingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.calls)
 
     async def test_resume_without_second_submission(self):
+        self.response = {"data": [{"b64_json": fx.ENCODED}]}
         await self.configure(transport="batch")
         replies = [
             {"batch_protocol": "qwen-fifo-1"},

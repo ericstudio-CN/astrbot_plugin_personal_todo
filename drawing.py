@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import re
+import time
+import zlib
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -18,9 +21,7 @@ from .manual_image import (
     MAX_BYTES,
     ImageError,
     generate,
-    image_mime,
     number,
-    parse_result,
     read_limited,
     request_config,
 )
@@ -143,12 +144,87 @@ async def expand(service, data, origin, g):
             return out
 
 
+def batch_client(image):
+    read = max(120, number(image, "timeout_seconds", 120, 5, 600))
+    return httpx.AsyncClient(timeout=httpx.Timeout(20, read=read), trust_env=False)
+
+
 async def api(client, url, headers, method="GET", body=None):
-    async with client.stream(
-        method, url, headers={**headers, "Accept-Encoding": "identity"}, json=body
-    ) as r:
-        raw = await read_limited(r, MAX_BYTES * 2)
-    return await asyncio.to_thread(json.loads, raw)
+    fetch = method == "GET" and "/images/batches/" in url.path
+    phase = "等待响应头"
+    start = time.monotonic()
+    try:
+        async with client.stream(
+            method,
+            url,
+            headers={**headers, "Accept-Encoding": "identity"},
+            json=body,
+            **({} if fetch else {"timeout": 20}),
+        ) as r:
+            phase = "读取正文"
+            if fetch and r.status_code in (408, 429, 500, 502, 503, 504):
+                raise httpx.ReadError(f"HTTP {r.status_code}")
+            if fetch and r.status_code in (404, 410):
+                raise ImageError("原任务或图片缓存已不存在，未重新生成。")
+            raw = await read_limited(r, MAX_BYTES * 2)
+            size = r.headers.get("content-length")
+            if size and len(raw) != int(size):
+                raise httpx.ReadError("响应不完整")
+        phase = "解析正文"
+        result = await asyncio.to_thread(json.loads, raw)
+        if not isinstance(result, dict):
+            raise ImageError("批量接口没有返回 JSON 对象。")
+        if fetch:
+            logger.info(
+                "批量 GET index=%s HTTP=%s bytes=%s elapsed=%.2fs",
+                url.path.split("/")[-1],
+                r.status_code,
+                len(raw),
+                time.monotonic() - start,
+            )
+        return result
+    except Exception as exc:
+        if fetch:
+            logger.warning(
+                "批量 GET index=%s %s失败 %s elapsed=%.2fs",
+                url.path.split("/")[-1],
+                phase,
+                type(exc).__name__,
+                time.monotonic() - start,
+            )
+        raise
+
+
+def decode_png(data):
+    if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
+        raise ImageError("批量图片 data 格式无效。")
+    value = data[0].get("b64_json")
+    if not isinstance(value, str) or not value or len(value) > 4 * ((MAX_BYTES + 2) // 3):
+        raise ImageError("缺少有效的 b64_json。")
+    try:
+        png = base64.b64decode(value, validate=True)
+    except ValueError:
+        raise ImageError("图片 Base64 不完整。") from None
+    if len(png) > MAX_BYTES or not png.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
+        raise ImageError("批量结果不是有效 PNG。")
+    pos = 8
+    pixels = False
+    while pos + 12 <= len(png):
+        n = int.from_bytes(png[pos : pos + 4], "big")
+        end = pos + 8 + n
+        if end + 4 > len(png) or zlib.crc32(png[pos + 4 : end]) != int.from_bytes(
+            png[end : end + 4], "big"
+        ):
+            break
+        kind = png[pos + 4 : pos + 8]
+        pos = end + 4
+        if kind == b"IDAT" and n:
+            pixels = True
+        if kind == b"IEND":
+            if pixels and not n and pos == len(png):
+                return png
+            break
+    raise ImageError("PNG 不完整或校验失败。")
 
 
 async def supports(client, url, headers, mode):
@@ -175,7 +251,7 @@ class Queue:
         self.tasks = set()
 
     def checkpoint(self, j=None):
-        key = "drawing:pending:" + self.p.owner
+        key = "drawing:pending:" + (j.owner if j else self.p.owner)
         if j is None:
             return self.p.store.get_meta(key)
         state = dict(
@@ -310,7 +386,7 @@ class Queue:
 
     async def send(self, j, msg):
         if not self.p._owned_chat(j.event) or self.p._closing:
-            return
+            raise ImageError("会话不可用，未发送。")
         if isinstance(msg, bytes):
             msg = j.event.chain_result([await asyncio.to_thread(Comp.Image.fromBytes, msg)])
         else:
@@ -322,7 +398,7 @@ class Queue:
             async with self.p.manual_images.lock:
                 if hasattr(j, "job"):
                     url, headers, _ = request_config(j.image, "check")
-                    async with httpx.AsyncClient(timeout=20, trust_env=False) as client:
+                    async with batch_client(j.image) as client:
                         await asyncio.wait_for(
                             self.poll(
                                 j, client, url.copy_with(path="/v1/images/batches"), headers, j.job
@@ -349,6 +425,10 @@ class Queue:
         except Exception as exc:
             logger.warning("绘图 #%s %s失败 %s", j.id, j.stage, type(exc).__name__)
             reason = str(exc) if isinstance(exc, ImageError) else "请求异常，未自动重试。"
+            if hasattr(j, "job") and not j.cancel and j.done < j.total:
+                if not isinstance(exc, ImageError):
+                    reason = f"{type(exc).__name__}。"
+                reason += "已保留原任务，请用 /恢复绘图 继续取图，不要重新下单。"
             try:
                 await self.send(j, f"#{j.id} {j.stage}停止，已发送 {j.done}/{j.total}。{reason}")
             except Exception:
@@ -360,7 +440,7 @@ class Queue:
         url, headers, body = request_config(j.image, prompts[0])
         timeout = number(j.image, "timeout_seconds", 120, 5, 600)
         j.stage = "生图"
-        async with httpx.AsyncClient(timeout=20, trust_env=False) as client:
+        async with batch_client(j.image) as client:
             if len(prompts) > 1 and await supports(
                 client, url, headers, j.data["settings"]["transport"]
             ):
@@ -393,22 +473,45 @@ class Queue:
         try:
             while j.done < j.total:
                 self.check(j)
-                j.stage = "生图"
-                state = await api(client, path(j.done), headers)
+                j.stage = "批量取图"
+                for attempt in range(3):
+                    self.check(j)
+                    try:
+                        state = await api(client, path(j.done), headers)
+                        break
+                    except (httpx.TransportError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                        if attempt == 2:
+                            raise
+                        logger.warning(
+                            "绘图 #%s index=%s %s，仅重试原 GET %s/2",
+                            j.id,
+                            j.done,
+                            type(exc).__name__,
+                            attempt + 1,
+                        )
+                        await asyncio.sleep(2**attempt)
                 if "data" not in state:
-                    if state.get("state") != "running":
-                        raise ImageError("GPU 作业停止。")
+                    ready = state.get("done")
+                    if (
+                        state.get("state") != "running"
+                        or state.get("total") != j.total
+                        or type(ready) is not int
+                        or not 0 <= ready <= j.done
+                    ):
+                        raise ImageError("任务状态与图片索引不匹配，未收到图片。")
+                    j.stage = f"等待图片（后端完成 {ready}/{j.total}）"
                     await asyncio.sleep(3)
                     continue
-                png = await asyncio.to_thread(lambda: parse_result(json.dumps(state)))
-                if not isinstance(png, bytes) or len(png) > MAX_BYTES:
-                    raise ImageError("批量图片无效。")
-                image_mime(png)
+                j.stage = "图片校验"
+                png = await asyncio.to_thread(decode_png, state["data"])
+                logger.info("绘图 #%s index=%s PNG 校验通过 bytes=%s", j.id, j.done, len(png))
                 self.check(j)
                 j.stage = "图片发送"
                 await self.send(j, png)
                 j.done += 1
+                j.stage = "保存进度"
                 self.checkpoint(j)
+                logger.info("绘图 #%s QQ 发送调用完成 %s/%s", j.id, j.done, j.total)
                 try:
                     await api(client, path(j.done - 1), headers, "POST")
                 except Exception:
