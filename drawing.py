@@ -385,14 +385,8 @@ class Queue:
             raise ImageError("这条指令已经处理过了。")
         if len(self.jobs) >= cfg["queue_limit"]:
             raise ImageError("绘图队列已满。")
-        limit = number(image, "daily_limit", 5, 0, 100)
         if total:
             request_config(image, "check")
-            reserved = sum(j.total - j.charged for j in self.jobs if not j.cancel)
-            if len(quota["keys"]) + reserved + total > limit:
-                raise ImageError(
-                    f"需要 {total} 张，今日剩余额度 {max(0, limit - len(quota['keys']) - reserved)} 张。"
-                )
         self.serial += 1
         j = SimpleNamespace(
             id=self.serial,
@@ -408,7 +402,6 @@ class Queue:
             meter=billing.meter(cfg),
             data=data,
             image=dict(image),
-            limit=limit,
         )
         self.jobs.append(j)
         self.p.enhancer.recent.append(key)
@@ -430,8 +423,8 @@ class Queue:
     def charge(self, j, n):
         self.check(j)
         q = self.quota(j.owner)
-        if len(q["keys"]) + n > j.limit or not j.charged and j.key in q["keys"]:
-            raise ImageError("额度不足或重复消息。")
+        if not j.charged and j.key in q["keys"]:
+            raise ImageError("这条指令已经处理过了。")
         q["keys"].extend(
             j.key if i == 0 else f"{j.key}:{i}" for i in range(j.charged, j.charged + n)
         )

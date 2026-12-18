@@ -223,9 +223,14 @@ class DrawingTests(unittest.IsolatedAsyncioTestCase):
             [json.loads(c.content)["prompt"] for c in self.calls], ["画面甲", "画面乙", "星空"]
         )
 
+    async def test_batch_ignores_legacy_daily_limit(self):
+        await self.configure()
+        self.settings["daily_limit"] = 0
+        result = await self.finish(await self.submit("/画图 7 x"))
+        self.assertEqual(result, [[fx.PNG]] * 7)
+
     async def test_validation_before_billing(self):
         await self.configure()
-        self.assertIn("额度", (await self.submit("/增强画图 5 a 增强画图 2 b")).result)
         self.assertIn("不存在", (await self.submit("/增强画图 2 a 增强画图 @未知 b")).result)
         self.assertIn("范围", (await self.submit("/画图 0 x")).result)
         self.model.text_chat.assert_not_awaited()

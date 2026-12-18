@@ -244,7 +244,7 @@ def instructions(data, image, listing=False):
             "/补充提示词 @自由 内容　自由优化",
             "/提示词模板　查看可用模板",
             "/画图 帮助　查看说明",
-            f"连续绘图{'开启' if cfg['multi'] else '关闭'} · 每组最多{cfg['group_limit']}张，合计{cfg['total_limit']}张，按张扣额度",
+            f"连续绘图{'开启' if cfg['multi'] else '关闭'} · 每组最多{cfg['group_limit']}张，合计{cfg['total_limit']}张",
             "/画图 3 雨景　同词多图，/自拍 也可用",
             "/增强画图 5 @通用 扩散 雨景 提示词返回 增强画图 2 星空",
             "可换行分组。返回提示词 / 提示词返回 只回本组，加「全部」回所有组。控制词需用空白分隔，正文可加双引号。",

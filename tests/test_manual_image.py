@@ -151,7 +151,7 @@ class ManualImageTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("公网", await self.dispatch(ImageEvent("/画图 x")))
         self.assertEqual(1, len(self.calls))
 
-    async def test_timeout_cost_persists_and_resets_at_beijing_midnight(self):
+    async def test_timeout_dedup_persists_and_resets_at_beijing_midnight(self):
         self.settings["daily_limit"] = 1
         clock = fixtures.stamp("2026-12-16T23:59:59+08:00")
         adapter.time.time.return_value = clock
@@ -162,7 +162,8 @@ class ManualImageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(1, len(self.calls))
         self.plugin.store.close()
         self.plugin.store = adapter.TaskStore(self.path)
-        self.assertIn("额度", await self.dispatch(ImageEvent("/画图 y", message_id="2")))
+        self.assertIn("已经处理", await self.dispatch(ImageEvent("/画图 x")))
+        self.assertEqual([PNG], await self.dispatch(ImageEvent("/画图 y", message_id="2")))
         adapter.time.time.return_value = clock + 1
         self.assertEqual([PNG], await self.dispatch(ImageEvent("/画图 y", message_id="3")))
 

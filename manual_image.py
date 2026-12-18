@@ -41,7 +41,7 @@ def match_command(text, config):
 def number(config, key, default, low, high):
     value = config.get(key, default)
     if type(value) is not int or not low <= value <= high:
-        raise ImageError("请检查生图尺寸、每日额度和超时设置。")
+        raise ImageError("请检查生图尺寸和超时设置。")
     return value
 
 
@@ -196,7 +196,6 @@ class ManualImages:
             try:
                 request = request_config(config, prompt)
                 timeout = number(config, "timeout_seconds", 120, 5, 600)
-                limit = number(config, "daily_limit", 5, 0, 100)
             except (ValueError, TypeError, AttributeError, httpx.InvalidURL):
                 raise ImageError("请检查生图地址、模型和自定义请求头配置。") from None
             day = datetime.fromtimestamp(now, LOCAL_TZ).date().isoformat()
@@ -205,8 +204,6 @@ class ManualImages:
             keys = quota.get("keys", []) if quota.get("day") == day else []
             if message_key in keys:
                 raise ImageError("这条生图指令已经处理过了。")
-            if len(keys) >= limit:
-                raise ImageError("今天的手动生图额度已用完。")
             if optimize:
                 request[2]["prompt"] = await optimize()
                 submitted = datetime.fromtimestamp(time.time(), LOCAL_TZ).date().isoformat()
